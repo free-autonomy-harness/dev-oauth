@@ -6,11 +6,15 @@ Vite, bundler, framework, or runtime dependencies.
 
 ## API
 
-### `GET /health`
+### `GET /health` (alias: `GET /healthz`)
 
-Returns `200` with `{"status":"ok"}`.
+Returns `200` with `{"status":"ok"}`. `/healthz` is an alias of `/health`.
 
-### `POST /exchange`
+### `POST /exchange` (alias: `POST /token`)
+
+`/token` is an alias of `/exchange`. A trailing slash is normalised, so
+`/exchange/` and `/token/` are accepted as well. The request contract is the
+same on every alias: JSON or form-encoded, as described below.
 
 Request body — either JSON:
 
@@ -41,15 +45,41 @@ On success, the Worker returns GitHub's access token:
 }
 ```
 
+All token-endpoint responses — success and errors alike, on `/exchange` and
+`/token` — carry `Cache-Control: no-store`.
+
 Invalid input returns `400`. Missing Worker configuration returns `500`, and an
-unavailable or malformed GitHub response returns `502`.
+unavailable or malformed GitHub response returns `502`. If GitHub itself
+returns an OAuth error, its `error` and `error_description` are passed through
+unchanged (`400` when GitHub's token response carries the error, `502` when
+GitHub's response itself failed), with a Worker-supplied `error_description`
+if GitHub did not provide a usable one. The Worker's own errors likewise always
+include both an `error` code and a human-readable `error_description`, for
+example:
+
+```json
+{
+  "error": "code_and_redirect_uri_required",
+  "error_description": "code and redirect_uri are required."
+}
+```
+
+A GitHub response whose `access_token` is missing, not a string, or an empty
+or whitespace-only string is treated as malformed and returns
+`502 {"error":"github_invalid_response", ...}`.
+
+Requests to unknown routes return `404 {"error":"not_found", ...}`. When the
+request `Origin` matches `ALLOWED_ORIGIN`, that `404` response includes the
+CORS headers, so a browser caller can read it.
 
 ### CORS
 
 `ALLOWED_ORIGIN` must contain exactly one origin, without a trailing slash or
 wildcard. Preflight requests are accepted only when the request `Origin`
-matches it exactly. `POST` responses from an allowed browser origin include the
-matching `Access-Control-Allow-Origin` header.
+matches it exactly; this applies on `/exchange`, `/token`, and their
+trailing-slash variants. `POST` responses from an allowed browser origin
+include the matching `Access-Control-Allow-Origin` header, as do `404`
+responses for unknown routes when the origin is allowed.
 
 ## Configuration
 

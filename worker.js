@@ -1,10 +1,41 @@
 const GITHUB_TOKEN_URL = "https://github.com/login/oauth/access_token";
 const JSON_HEADERS = { "Content-Type": "application/json; charset=utf-8" };
+const NO_STORE_HEADERS = { "Cache-Control": "no-store" };
+const HEALTH_PATHS = new Set(["/health", "/healthz"]);
+// /token is an alias of /exchange; a trailing slash is normalised away.
+const TOKEN_PATHS = new Set([
+  "/exchange",
+  "/exchange/",
+  "/token",
+  "/token/",
+]);
 
 function jsonResponse(body, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(body), {
     status,
     headers: { ...JSON_HEADERS, ...extraHeaders },
+  });
+}
+
+function errorResponse(error, errorDescription, status, extraHeaders = {}) {
+  return jsonResponse(
+    { error, error_description: errorDescription },
+    status,
+    extraHeaders,
+  );
+}
+
+// Every token-endpoint response (success or error) carries no-store so
+// OAuth codes and tokens are never stored by shared/browser caches.
+function tokenErrorResponse(
+  error,
+  errorDescription,
+  status,
+  extraHeaders = {},
+) {
+  return errorResponse(error, errorDescription, status, {
+    ...NO_STORE_HEADERS,
+    ...extraHeaders,
   });
 }
 
@@ -26,12 +57,28 @@ function corsHeaders(origin) {
   };
 }
 
+function corsHeadersForRequest(env, requestOrigin) {
+  const origin = allowedOrigin(env);
+  if (!requestOrigin || !origin || requestOrigin !== origin) {
+    return {};
+  }
+  return corsHeaders(origin);
+}
+
 function corsError() {
-  return jsonResponse({ error: "origin_not_allowed" }, 403);
+  return tokenErrorResponse(
+    "origin_not_allowed",
+    "Origin is not allowed.",
+    403,
+  );
 }
 
 function serverMisconfigured() {
-  return jsonResponse({ error: "server_misconfigured" }, 500);
+  return tokenErrorResponse(
+    "server_misconfigured",
+    "Server is not configured.",
+    500,
+  );
 }
 
 async function parseExchangePayload(request) {
@@ -96,15 +143,28 @@ async function handleExchange(request, env, requestOrigin) {
     return corsError();
   }
 
-  const headers = requestOrigin ? corsHeaders(origin) : {};
+  const headers = {
+    ...NO_STORE_HEADERS,
+    ...(requestOrigin ? corsHeaders(origin) : {}),
+  };
 
   if (!env?.GITHUB_CLIENT_ID || !env?.GITHUB_CLIENT_SECRET) {
-    return jsonResponse({ error: "server_misconfigured" }, 500, headers);
+    return tokenErrorResponse(
+      "server_misconfigured",
+      "Server is not configured.",
+      500,
+      headers,
+    );
   }
 
   const parsed = await parseExchangePayload(request);
   if (!parsed.ok) {
-    return jsonResponse({ error: "invalid_json" }, 400, headers);
+    return tokenErrorResponse(
+      "invalid_json",
+      "Request body is not valid JSON.",
+      400,
+      headers,
+    );
   }
   const payload = parsed.payload;
 
@@ -116,8 +176,9 @@ async function handleExchange(request, env, requestOrigin) {
     typeof payload.redirect_uri !== "string" ||
     payload.redirect_uri.trim().length === 0
   ) {
-    return jsonResponse(
-      { error: "code_and_redirect_uri_required" },
+    return tokenErrorResponse(
+      "code_and_redirect_uri_required",
+      "code and redirect_uri are required.",
       400,
       headers,
     );
@@ -139,26 +200,77 @@ async function handleExchange(request, env, requestOrigin) {
       }),
     });
   } catch {
-    return jsonResponse({ error: "github_unavailable" }, 502, headers);
+    return tokenErrorResponse(
+      "github_unavailable",
+      "GitHub is unavailable.",
+      502,
+      headers,
+    );
   }
 
   let githubPayload;
   try {
     githubPayload = await githubResponse.json();
   } catch {
-    return jsonResponse({ error: "github_invalid_response" }, 502, headers);
+    return tokenErrorResponse(
+      "github_invalid_response",
+      "GitHub returned an invalid response.",
+      502,
+      headers,
+    );
+  }
+
+  // Pass GitHub's OAuth error through unchanged so callers can show the
+  // provider's own explanation. A usable error_description from GitHub is
+  // preserved; otherwise fall back to our own description. The status keeps
+  // the previous mapping: a 400 for an OAuth error on an ok upstream
+  // response, 502 when GitHub itself failed.
+  const githubError =
+    typeof githubPayload?.error === "string" &&
+    githubPayload.error.trim().length > 0
+      ? githubPayload.error
+      : null;
+  const githubErrorDescription =
+    typeof githubPayload?.error_description === "string" &&
+    githubPayload.error_description.trim().length > 0
+      ? githubPayload.error_description
+      : null;
+  if (githubPayload?.error) {
+    if (githubError) {
+      return tokenErrorResponse(
+        githubError,
+        githubErrorDescription ?? "GitHub OAuth exchange failed.",
+        githubResponse.ok ? 400 : 502,
+        headers,
+      );
+    }
+    return tokenErrorResponse(
+      "github_oauth_error",
+      "GitHub OAuth exchange failed.",
+      githubResponse.ok ? 400 : 502,
+      headers,
+    );
   }
 
   if (!githubResponse.ok) {
-    return jsonResponse({ error: "github_upstream_error" }, 502, headers);
+    return tokenErrorResponse(
+      "github_upstream_error",
+      "GitHub returned an unexpected error.",
+      502,
+      headers,
+    );
   }
 
-  if (githubPayload?.error) {
-    return jsonResponse({ error: "github_oauth_error" }, 400, headers);
-  }
-
-  if (typeof githubPayload.access_token !== "string") {
-    return jsonResponse({ error: "github_invalid_response" }, 502, headers);
+  if (
+    typeof githubPayload?.access_token !== "string" ||
+    githubPayload.access_token.trim().length === 0
+  ) {
+    return tokenErrorResponse(
+      "github_invalid_response",
+      "GitHub returned an invalid response.",
+      502,
+      headers,
+    );
   }
 
   const responseBody = { access_token: githubPayload.access_token };
@@ -177,10 +289,11 @@ export default {
     const url = new URL(request.url);
     const requestOrigin = request.headers.get("Origin");
 
-    if (url.pathname === "/health") {
+    if (HEALTH_PATHS.has(url.pathname)) {
       if (request.method !== "GET") {
-        return jsonResponse(
-          { error: "method_not_allowed" },
+        return errorResponse(
+          "method_not_allowed",
+          "Method not allowed.",
           405,
           { Allow: "GET" },
         );
@@ -188,8 +301,13 @@ export default {
       return jsonResponse({ status: "ok" });
     }
 
-    if (url.pathname !== "/exchange") {
-      return jsonResponse({ error: "not_found" }, 404);
+    if (!TOKEN_PATHS.has(url.pathname)) {
+      // Unknown routes still answer with CORS headers for a permitted
+      // origin, so a browser caller can read the 404 instead of an opaque
+      // CORS failure.
+      return errorResponse("not_found", "Not found.", 404, {
+        ...corsHeadersForRequest(env, requestOrigin),
+      });
     }
 
     if (request.method === "OPTIONS") {
@@ -200,14 +318,21 @@ export default {
       if (requestOrigin !== origin) {
         return corsError();
       }
-      return new Response(null, { status: 204, headers: corsHeaders(origin) });
+      return new Response(null, {
+        status: 204,
+        headers: { ...NO_STORE_HEADERS, ...corsHeaders(origin) },
+      });
     }
 
     if (request.method !== "POST") {
-      return jsonResponse(
-        { error: "method_not_allowed" },
+      return tokenErrorResponse(
+        "method_not_allowed",
+        "Method not allowed.",
         405,
-        { Allow: "POST, OPTIONS" },
+        {
+          Allow: "POST, OPTIONS",
+          ...corsHeadersForRequest(env, requestOrigin),
+        },
       );
     }
 

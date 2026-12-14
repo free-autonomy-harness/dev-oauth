@@ -12,7 +12,7 @@ Returns `200` with `{"status":"ok"}`.
 
 ### `POST /exchange`
 
-Request body:
+Request body — either JSON:
 
 ```json
 {
@@ -20,6 +20,16 @@ Request body:
   "redirect_uri": "https://app.example.com/auth/github/callback"
 }
 ```
+
+— or form-encoded (`application/x-www-form-urlencoded`), as sent by the
+console with `new URLSearchParams({ code, redirect_uri })`:
+
+```
+code=github-oauth-code&redirect_uri=https%3A%2F%2Fapp.example.com%2Fauth%2Fgithub%2Fcallback
+```
+
+Bodies without a recognised `Content-Type` are parsed as JSON first, then as
+form-encoded data. Both fields are required and must be non-empty.
 
 On success, the Worker returns GitHub's access token:
 

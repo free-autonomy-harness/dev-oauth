@@ -23,7 +23,21 @@ function exchangeRequest(body, origin = ALLOWED_ORIGIN) {
       "Content-Type": "application/json",
       ...(origin ? { Origin: origin } : {}),
     },
-    body: JSON.stringify(body),
+    body: typeof body === "string" ? body : JSON.stringify(body),
+  });
+}
+
+function formExchangeRequest(body, origin = ALLOWED_ORIGIN) {
+  // Mirrors the console: fetch(..., { body: new URLSearchParams({...}) })
+  // sends application/x-www-form-urlencoded.
+  return new Request("https://worker.test/exchange", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+      ...(origin ? { Origin: origin } : {}),
+    },
+    body:
+      typeof body === "string" ? body : new URLSearchParams(body),
   });
 }
 
@@ -97,6 +111,173 @@ test("POST /exchange exchanges a code for a GitHub access token", async (t) => {
     body.get("redirect_uri"),
     "https://app.example.com/auth/github/callback",
   );
+});
+
+test("POST /exchange accepts form-encoded code and redirect_uri", async (t) => {
+  const fetchMock = mockFetch(
+    jsonResponse({
+      access_token: "gho_form_access_token",
+      token_type: "bearer",
+      scope: "read:user",
+    }),
+  );
+  t.after(() => fetchMock.restore());
+
+  const response = await worker.fetch(
+    formExchangeRequest({
+      code: "form-oauth-code",
+      redirect_uri: "https://app.example.com/auth/github/callback",
+    }),
+    environment(),
+  );
+
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), {
+    access_token: "gho_form_access_token",
+    token_type: "bearer",
+    scope: "read:user",
+  });
+  assert.equal(
+    response.headers.get("Access-Control-Allow-Origin"),
+    ALLOWED_ORIGIN,
+  );
+  assert.equal(fetchMock.calls.length, 1);
+
+  const [call] = fetchMock.calls;
+  assert.equal(call.url, "https://github.com/login/oauth/access_token");
+  const body = new URLSearchParams(call.options.body);
+  assert.equal(body.get("client_id"), CLIENT_ID);
+  assert.equal(body.get("client_secret"), CLIENT_SECRET);
+  assert.equal(body.get("code"), "form-oauth-code");
+  assert.equal(
+    body.get("redirect_uri"),
+    "https://app.example.com/auth/github/callback",
+  );
+});
+
+test("POST /exchange rejects a bad code sent form-encoded", async (t) => {
+  const fetchMock = mockFetch(
+    jsonResponse({
+      error: "bad_verification_code",
+      error_description: "The code passed is incorrect or expired.",
+    }),
+  );
+  t.after(() => fetchMock.restore());
+
+  const response = await worker.fetch(
+    formExchangeRequest({
+      code: "expired-form-code",
+      redirect_uri: "https://app.example.com/auth/github/callback",
+    }),
+    environment(),
+  );
+
+  assert.equal(response.status, 400);
+  assert.deepEqual(await response.json(), { error: "github_oauth_error" });
+  assert.equal(fetchMock.calls.length, 1);
+});
+
+test("POST /exchange still accepts JSON (regression)", async (t) => {
+  const fetchMock = mockFetch(
+    jsonResponse({
+      access_token: "gho_json_regression_token",
+      token_type: "bearer",
+      scope: "",
+    }),
+  );
+  t.after(() => fetchMock.restore());
+
+  const response = await worker.fetch(
+    exchangeRequest({
+      code: "json-oauth-code",
+      redirect_uri: "https://app.example.com/auth/github/callback",
+    }),
+    environment(),
+  );
+
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), {
+    access_token: "gho_json_regression_token",
+    token_type: "bearer",
+    scope: "",
+  });
+  assert.equal(fetchMock.calls.length, 1);
+  const body = new URLSearchParams(fetchMock.calls[0].options.body);
+  assert.equal(body.get("code"), "json-oauth-code");
+  assert.equal(
+    body.get("redirect_uri"),
+    "https://app.example.com/auth/github/callback",
+  );
+
+  const invalidJson = await worker.fetch(
+    exchangeRequest("{not json"),
+    environment(),
+  );
+  assert.equal(invalidJson.status, 400);
+  assert.deepEqual(await invalidJson.json(), { error: "invalid_json" });
+  assert.equal(fetchMock.calls.length, 1);
+});
+
+test("POST /exchange falls back to text-parsing form data", async (t) => {
+  const fetchMock = mockFetch(
+    jsonResponse({ access_token: "gho_fallback_token" }),
+  );
+  t.after(() => fetchMock.restore());
+
+  const formBody = new URLSearchParams({
+    code: "fallback-code",
+    redirect_uri: "https://app.example.com/auth/github/callback",
+  }).toString();
+  const response = await worker.fetch(
+    new Request("https://worker.test/exchange", {
+      method: "POST",
+      headers: {
+        "Content-Type": "text/plain",
+        Origin: ALLOWED_ORIGIN,
+      },
+      body: formBody,
+    }),
+    environment(),
+  );
+
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), {
+    access_token: "gho_fallback_token",
+  });
+  assert.equal(fetchMock.calls.length, 1);
+  const body = new URLSearchParams(fetchMock.calls[0].options.body);
+  assert.equal(body.get("code"), "fallback-code");
+});
+
+test("POST /exchange rejects missing code or redirect_uri", async (t) => {
+  const fetchMock = mockFetch(jsonResponse({ access_token: "unexpected" }));
+  t.after(() => fetchMock.restore());
+
+  const cases = [
+    ["form without redirect_uri", formExchangeRequest({ code: "abc" })],
+    [
+      "form without code",
+      formExchangeRequest({
+        redirect_uri: "https://app.example.com/auth/github/callback",
+      }),
+    ],
+    ["form with blank code", formExchangeRequest({ code: "  ", redirect_uri: "https://app.example.com/auth/github/callback" })],
+    ["JSON without code", exchangeRequest({ redirect_uri: "https://app.example.com/auth/github/callback" })],
+    ["JSON without redirect_uri", exchangeRequest({ code: "abc" })],
+    ["JSON empty object", exchangeRequest({})],
+    ["empty form body", formExchangeRequest("")],
+  ];
+
+  for (const [name, request] of cases) {
+    const response = await worker.fetch(request, environment());
+    assert.equal(response.status, 400, name);
+    assert.deepEqual(
+      await response.json(),
+      { error: "code_and_redirect_uri_required" },
+      name,
+    );
+  }
+  assert.equal(fetchMock.calls.length, 0);
 });
 
 test("POST /exchange rejects a bad GitHub authorization code", async (t) => {

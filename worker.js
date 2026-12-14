@@ -34,6 +34,62 @@ function serverMisconfigured() {
   return jsonResponse({ error: "server_misconfigured" }, 500);
 }
 
+async function parseExchangePayload(request) {
+  const contentType = (
+    request.headers.get("Content-Type") ?? ""
+  ).toLowerCase();
+
+  if (contentType.includes("application/x-www-form-urlencoded")) {
+    const params = new URLSearchParams(await request.text());
+    return {
+      ok: true,
+      payload: {
+        code: params.get("code"),
+        redirect_uri: params.get("redirect_uri"),
+      },
+    };
+  }
+
+  if (
+    contentType.includes("application/json") ||
+    contentType.includes("+json")
+  ) {
+    try {
+      return { ok: true, payload: await request.json() };
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  // Fallback for requests without a recognised Content-Type: parse the
+  // body as JSON first, then as form-encoded data.
+  let text;
+  try {
+    text = await request.text();
+  } catch {
+    return { ok: false };
+  }
+  if (!text.trim()) {
+    return { ok: true, payload: {} };
+  }
+  try {
+    return { ok: true, payload: JSON.parse(text) };
+  } catch {
+    // Not JSON; try form-encoded below.
+  }
+  const params = new URLSearchParams(text);
+  if (params.has("code") || params.has("redirect_uri")) {
+    return {
+      ok: true,
+      payload: {
+        code: params.get("code"),
+        redirect_uri: params.get("redirect_uri"),
+      },
+    };
+  }
+  return { ok: false };
+}
+
 async function handleExchange(request, env, requestOrigin) {
   const origin = allowedOrigin(env);
   if (requestOrigin && (!origin || requestOrigin !== origin)) {
@@ -46,12 +102,11 @@ async function handleExchange(request, env, requestOrigin) {
     return jsonResponse({ error: "server_misconfigured" }, 500, headers);
   }
 
-  let payload;
-  try {
-    payload = await request.json();
-  } catch {
+  const parsed = await parseExchangePayload(request);
+  if (!parsed.ok) {
     return jsonResponse({ error: "invalid_json" }, 400, headers);
   }
+  const payload = parsed.payload;
 
   if (
     !payload ||

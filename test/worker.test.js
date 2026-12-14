@@ -4,6 +4,8 @@ import test from "node:test";
 import worker from "../worker.js";
 
 const ALLOWED_ORIGIN = "https://app.example.com";
+const FAH_CONSOLE_CALLBACK_URL =
+  "https://free-autonomy-harness.github.io/fah-console/";
 const CLIENT_ID = "test-client-id";
 const CLIENT_SECRET = "test-client-secret-do-not-log";
 
@@ -95,7 +97,7 @@ test("POST /exchange exchanges a code for a GitHub access token", async (t) => {
   const response = await worker.fetch(
     exchangeRequest({
       code: "oauth-code",
-      redirect_uri: "https://app.example.com/auth/github/callback",
+      redirect_uri: FAH_CONSOLE_CALLBACK_URL,
     }),
     environment(),
   );
@@ -122,10 +124,7 @@ test("POST /exchange exchanges a code for a GitHub access token", async (t) => {
   assert.equal(body.get("client_id"), CLIENT_ID);
   assert.equal(body.get("client_secret"), CLIENT_SECRET);
   assert.equal(body.get("code"), "oauth-code");
-  assert.equal(
-    body.get("redirect_uri"),
-    "https://app.example.com/auth/github/callback",
-  );
+  assert.equal(body.get("redirect_uri"), FAH_CONSOLE_CALLBACK_URL);
 });
 
 test("POST /exchange accepts form-encoded code and redirect_uri", async (t) => {
@@ -141,7 +140,7 @@ test("POST /exchange accepts form-encoded code and redirect_uri", async (t) => {
   const response = await worker.fetch(
     formExchangeRequest({
       code: "form-oauth-code",
-      redirect_uri: "https://app.example.com/auth/github/callback",
+      redirect_uri: FAH_CONSOLE_CALLBACK_URL,
     }),
     environment(),
   );
@@ -165,10 +164,7 @@ test("POST /exchange accepts form-encoded code and redirect_uri", async (t) => {
   assert.equal(body.get("client_id"), CLIENT_ID);
   assert.equal(body.get("client_secret"), CLIENT_SECRET);
   assert.equal(body.get("code"), "form-oauth-code");
-  assert.equal(
-    body.get("redirect_uri"),
-    "https://app.example.com/auth/github/callback",
-  );
+  assert.equal(body.get("redirect_uri"), FAH_CONSOLE_CALLBACK_URL);
 });
 
 test("POST /exchange rejects a bad code sent form-encoded", async (t) => {

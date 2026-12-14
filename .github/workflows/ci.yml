@@ -23,5 +23,6 @@ jobs:
         run: |
           node --check worker.js
           node --check test/worker.test.js
+          node --check test/config.test.js
       - name: Offline tests
         run: npm test

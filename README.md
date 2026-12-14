@@ -43,45 +43,159 @@ matching `Access-Control-Allow-Origin` header.
 
 ## Configuration
 
-Configure all GitHub OAuth credentials as Worker environment variables. They
-must never be committed to this repository.
+The Worker needs three environment values. Only one of them is plain text:
 
-- `GITHUB_CLIENT_ID` — GitHub OAuth App client ID
-- `GITHUB_CLIENT_SECRET` — GitHub OAuth App client secret
-- `ALLOWED_ORIGIN` — the exact browser origin allowed to call the Worker
+| Variable | Set via | Notes |
+|---|---|---|
+| `GITHUB_CLIENT_ID` | Worker secret (`wrangler secret put`) | GitHub OAuth App client ID. Never commit it. |
+| `GITHUB_CLIENT_SECRET` | Worker secret (`wrangler secret put`) | GitHub OAuth App client secret. Never commit it. |
+| `ALLOWED_ORIGIN` | `[vars]` in `wrangler.toml` | The exact browser origin allowed to call the Worker: one `https` origin, no trailing slash, path, or wildcard. |
 
-`wrangler.toml` contains only the non-secret `ALLOWED_ORIGIN` placeholder. Set
-both GitHub values as encrypted Worker secrets:
+`wrangler.toml` ships with the explicit placeholder
+`ALLOWED_ORIGIN = "https://app.example.com"`. That value is not a secret, but
+it is not your application origin: browser calls from any other origin are
+rejected with `403 {"error":"origin_not_allowed"}`. Replace it with the real
+production origin before deploying. `[vars]` changes take effect on the next
+`wrangler deploy`; Worker secrets take effect immediately when set.
 
-```sh
-npx wrangler secret put GITHUB_CLIENT_ID
-npx wrangler secret put GITHUB_CLIENT_SECRET
+Missing or empty GitHub credentials fail closed: `POST /exchange` returns
+`500 {"error":"server_misconfigured"}` and never calls GitHub.
+
+### Local development
+
+For `npx wrangler dev`, create a local `.dev.vars` file (it is gitignored —
+never commit it) with placeholder or local-development values:
+
+```text
+GITHUB_CLIENT_ID=...
+GITHUB_CLIENT_SECRET=...
+ALLOWED_ORIGIN=http://localhost:5173
 ```
 
-Edit `ALLOWED_ORIGIN` in `wrangler.toml` to the real application origin before
-deploying.
+(`http` is acceptable for a localhost origin in local development only;
+production origins must be `https`.)
+
+The offline tests do not need `.dev.vars` or Wrangler; they inject test
+environment values directly.
 
 ## Tests
 
 The tests are fully offline. They use Node's built-in test runner and replace
-`fetch` with a local mock; they never call GitHub.
+`fetch` with a local mock; they never call GitHub and need no installed
+dependencies. `test/config.test.js` additionally pins the shape of
+`wrangler.toml`: the `worker.js` entry point, a valid pinned
+`compatibility_date`, `workers_dev`, exactly one `[vars]` entry
+(`ALLOWED_ORIGIN`, committed as the `https://app.example.com` placeholder),
+no secret assignments, and `.gitignore`
+coverage for `.dev.vars` / `.wrangler/`.
 
 ```sh
 npm test
+node --check worker.js
+node --check test/worker.test.js
+node --check test/config.test.js
 ```
 
 ## Deploy
 
-1. Install the Cloudflare Wrangler CLI and authenticate it.
-2. Set `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` as Worker secrets.
-3. Set the exact production origin in `ALLOWED_ORIGIN` in `wrangler.toml`.
-4. Configure the same callback URL as `redirect_uri` in the GitHub OAuth App.
-5. Deploy and check the health endpoint.
+Deploy is an operator-run step (this repository never deploys itself and
+contains no production secrets). Run every command below from the repository
+root. Wrangler is invoked via `npx` — no dependency is added to
+`package.json`; the first run may download it. Requires Node.js >= 20 and a
+Cloudflare account allowed to manage Workers.
 
-```sh
-npx wrangler deploy
-curl https://<worker-name>.<account-subdomain>.workers.dev/health
-```
+1. Authenticate Wrangler (interactive browser login; do not paste tokens
+   into shell history or commit them):
+
+   ```sh
+   npx wrangler login
+   ```
+
+2. Verify the checkout offline:
+
+   ```sh
+   npm test
+   node --check worker.js
+   ```
+
+3. Set the exact production origin in `wrangler.toml`, replacing the
+   placeholder (no trailing slash, no wildcard), e.g.:
+
+   ```toml
+   [vars]
+   ALLOWED_ORIGIN = "https://app.example.org"
+   ```
+
+   In the GitHub OAuth App settings, set the Authorization callback URL to
+   exactly the `redirect_uri` your application sends (for example
+   `https://<app-origin>/auth/github/callback`); the values must match
+   byte-for-byte.
+
+4. Optionally validate the bundle and configuration without publishing:
+
+   ```sh
+   npx wrangler deploy --dry-run
+   ```
+
+5. Deploy. `workers_dev = true` is pinned in `wrangler.toml`, so Wrangler
+   prints a `https://oauth-worker-tool.<account-subdomain>.workers.dev` URL;
+   copy it as `<worker-host>` for the checks below. (If you later attach a
+   custom domain or routes, revisit `workers_dev`.)
+
+   ```sh
+   npx wrangler deploy
+   ```
+
+6. Set both GitHub values as Worker secrets. Enter each value at the prompt
+   Wrangler shows — never pass it as a command-line argument, and never put
+   it in `wrangler.toml` or a committed file:
+
+   ```sh
+   npx wrangler secret put GITHUB_CLIENT_ID
+   npx wrangler secret put GITHUB_CLIENT_SECRET
+   npx wrangler secret list   # lists secret names only, never values
+   ```
+
+   No redeploy is needed after setting secrets. Until both are set,
+   `POST /exchange` returns `500 server_misconfigured` by design, while
+   `GET /health` keeps returning `200`.
+
+7. Smoke-check the deployment (substitute your `<worker-host>` and
+   `<app-origin>`). The `POST` below sends an empty JSON object, so it
+   proves routing, CORS, and secret wiring without consuming a one-time
+   OAuth code or calling GitHub:
+
+   ```sh
+   curl --fail --show-error https://<worker-host>/health
+   # expect: 200 {"status":"ok"}
+
+   curl -i -X POST https://<worker-host>/exchange \
+     -H "Origin: https://<app-origin>" \
+     -H "Content-Type: application/json" \
+     -d '{}'
+   # expect: 400 {"error":"code_and_redirect_uri_required"}
+   # 500 server_misconfigured = a secret from step 6 is missing
+   # 403 origin_not_allowed   = ALLOWED_ORIGIN does not match <app-origin>
+
+   curl -i -X OPTIONS https://<worker-host>/exchange \
+     -H "Origin: https://<app-origin>" \
+     -H "Access-Control-Request-Method: POST"
+   # expect: 204 with Access-Control-Allow-Origin: https://<app-origin>
+   ```
+
+8. Confirm once end-to-end through the real browser OAuth flow of your
+   application. Do not test with a real authorization code via `curl`:
+   codes are short-lived and single-use.
+
+### Rotation and rollback
+
+- Rotate a credential by re-running the matching
+  `npx wrangler secret put <name>` from step 6; it takes effect without a
+  redeploy.
+- Change `ALLOWED_ORIGIN` in `wrangler.toml` and re-run
+  `npx wrangler deploy` — `[vars]` changes require a redeploy.
+- Roll back a bad deployment with `npx wrangler deployments list` followed
+  by `npx wrangler rollback <version-id>`.
 
 The Worker sends the client ID and secret only to GitHub's OAuth token
 endpoint. It does not log credentials, OAuth codes, or access tokens.

@@ -21,7 +21,7 @@ Request body — either JSON:
 ```json
 {
   "code": "github-oauth-code",
-  "redirect_uri": "https://app.example.com/auth/github/callback"
+  "redirect_uri": "https://free-autonomy-harness.github.io/fah-console/"
 }
 ```
 
@@ -29,7 +29,7 @@ Request body — either JSON:
 console with `new URLSearchParams({ code, redirect_uri })`:
 
 ```
-code=github-oauth-code&redirect_uri=https%3A%2F%2Fapp.example.com%2Fauth%2Fgithub%2Fcallback
+code=github-oauth-code&redirect_uri=https%3A%2F%2Ffree-autonomy-harness.github.io%2Ffah-console%2F
 ```
 
 Bodies without a recognised `Content-Type` are parsed as JSON first, then as
@@ -95,8 +95,13 @@ The Worker needs three environment values. Only one of them is plain text:
 `ALLOWED_ORIGIN = "https://app.example.com"`. That value is not a secret, but
 it is not your application origin: browser calls from any other origin are
 rejected with `403 {"error":"origin_not_allowed"}`. Replace it with the real
-production origin before deploying. `[vars]` changes take effect on the next
-`wrangler deploy`; Worker secrets take effect immediately when set.
+production origin before deploying. For the `fah-console` Pages deployment,
+the browser origin is `https://free-autonomy-harness.github.io`, while the OAuth
+callback/`redirect_uri` is the full Pages path
+`https://free-autonomy-harness.github.io/fah-console/`. `ALLOWED_ORIGIN` stores
+only the origin, so it must not include `/fah-console/`. `[vars]` changes take
+effect on the next `wrangler deploy`; Worker secrets take effect immediately
+when set.
 
 Missing or empty GitHub credentials fail closed: `POST /exchange` returns
 `500 {"error":"server_misconfigured"}` and never calls GitHub.
@@ -167,9 +172,9 @@ Cloudflare account allowed to manage Workers.
    ```
 
    In the GitHub OAuth App settings, set the Authorization callback URL to
-   exactly the `redirect_uri` your application sends (for example
-   `https://<app-origin>/auth/github/callback`); the values must match
-   byte-for-byte.
+   exactly the `redirect_uri` your application sends. For `fah-console` this is
+   `https://free-autonomy-harness.github.io/fah-console/`; the values must
+   match byte-for-byte.
 
 4. Optionally validate the bundle and configuration without publishing:
 

@@ -32,8 +32,26 @@ console with `new URLSearchParams({ code, redirect_uri })`:
 code=github-oauth-code&redirect_uri=https%3A%2F%2Ffree-autonomy-harness.github.io%2Ffah-console%2F
 ```
 
-Bodies without a recognised `Content-Type` are parsed as JSON first, then as
-form-encoded data. Both fields are required and must be non-empty.
+The request must send an `Origin` header that exactly matches
+`ALLOWED_ORIGIN`: a missing header is `403 {"error":"origin_required"}` and any
+other value - including `Origin: null` - is
+`403 {"error":"origin_not_allowed"}`. The check runs before the body is read.
+
+`Content-Type` is required and must be exactly `application/json`,
+`application/x-www-form-urlencoded`, or an `application/*+json` type (parameters
+such as `; charset=utf-8` are ignored). Anything else is rejected with `415`.
+The body may be at most 8192 bytes; the limit is enforced from
+`Content-Length` and again while streaming the body, so a missing or lying
+`Content-Length` cannot bypass it.
+
+Both fields are required. `code` must be 1-256 printable ASCII characters
+without spaces or control characters and is forwarded to GitHub exactly as
+sent (never trimmed). `redirect_uri` must be an absolute `http(s)` URL of at
+most 2048 characters without userinfo, fragment, spaces or control characters;
+plain `http` is accepted only for the `localhost`, `127.0.0.1` and `[::1]`
+development hosts. Repeated form parameters are rejected (`400`). JSON is
+parsed with `JSON.parse`, so duplicate JSON keys are not detectable: the last
+occurrence wins. This is a known limitation, not a guarantee.
 
 On success, the Worker returns GitHub's access token:
 
@@ -64,6 +82,28 @@ example:
 }
 ```
 
+The Worker's own error codes:
+
+| Status | `error` | Meaning |
+|---|---|---|
+| `400` | `invalid_json` | Body is not valid JSON. |
+| `400` | `invalid_request_body` | JSON is not an object. |
+| `400` | `duplicate_parameter` | A form parameter was repeated. |
+| `400` | `code_and_redirect_uri_required` | `code` or `redirect_uri` is missing. |
+| `400` | `invalid_code` | `code` is not 1-256 printable ASCII characters. |
+| `400` | `invalid_redirect_uri` | `redirect_uri` is not an acceptable absolute URL. |
+| `400` | `invalid_content_length` | `Content-Length` is not a non-negative integer. |
+| `403` | `origin_required` | No `Origin` header. |
+| `403` | `origin_not_allowed` | `Origin` does not exactly match `ALLOWED_ORIGIN` (or is `null`). |
+| `413` | `payload_too_large` | Body exceeds 8192 bytes. |
+| `415` | `unsupported_media_type` | `Content-Type` is not allowlisted. |
+| `500` | `server_misconfigured` | `ALLOWED_ORIGIN` is invalid, or GitHub credentials are missing. |
+| `502` | `github_unavailable` / `github_invalid_response` / `github_upstream_error` | GitHub could not be reached or answered unusably. |
+
+Clients that sent no `Origin` header, or relied on the old fallback parsing of
+unrecognised `Content-Type`s, are now rejected (`403` / `415`): this hardening
+is intentionally breaking for such clients.
+
 A GitHub response whose `access_token` is missing, not a string, or an empty
 or whitespace-only string is treated as malformed and returns
 `502 {"error":"github_invalid_response", ...}`.
@@ -74,12 +114,21 @@ CORS headers, so a browser caller can read it.
 
 ### CORS
 
-`ALLOWED_ORIGIN` must contain exactly one origin, without a trailing slash or
-wildcard. Preflight requests are accepted only when the request `Origin`
-matches it exactly; this applies on `/exchange`, `/token`, and their
-trailing-slash variants. `POST` responses from an allowed browser origin
-include the matching `Access-Control-Allow-Origin` header, as do `404`
-responses for unknown routes when the origin is allowed.
+`ALLOWED_ORIGIN` must contain exactly one canonical origin - `https://host`
+with an optional port, and nothing else: no path, query, fragment, credentials,
+trailing slash, wildcard or comma-separated list, and never the literal
+`null`. `http://localhost:5173` (any `http` origin on `localhost`) is accepted
+for local development only. An invalid value makes the token endpoints return
+`500 {"error":"server_misconfigured"}`; `GET /health` always stays `200`.
+
+Every `POST` and `OPTIONS` on `/exchange`, `/token`, and their trailing-slash
+variants must send `Origin` exactly equal to `ALLOWED_ORIGIN`; anything else is
+`403` before the body is read. Preflight requests are accepted only when the
+request `Origin` matches exactly. `POST` responses from an allowed browser
+origin include the matching `Access-Control-Allow-Origin` header - including
+error responses (`400`, `413`, `415`, `500`, `502`) - as do `404` responses for
+unknown routes when the origin is allowed. `403` origin errors never carry CORS
+headers.
 
 ## Configuration
 
@@ -89,12 +138,13 @@ The Worker needs three environment values. Only one of them is plain text:
 |---|---|---|
 | `GITHUB_CLIENT_ID` | Worker secret (`wrangler secret put`) | GitHub OAuth App client ID. Never commit it. |
 | `GITHUB_CLIENT_SECRET` | Worker secret (`wrangler secret put`) | GitHub OAuth App client secret. Never commit it. |
-| `ALLOWED_ORIGIN` | `[vars]` in `wrangler.toml` | The exact browser origin allowed to call the Worker: one `https` origin, no trailing slash, path, or wildcard. |
+| `ALLOWED_ORIGIN` | `[vars]` in `wrangler.toml` | The exact browser origin allowed to call the Worker: one canonical `https` origin (or an `http://localhost` origin in local development), no path, trailing slash, wildcard or comma list. |
 
 `wrangler.toml` commits the production origin
 `ALLOWED_ORIGIN = "https://free-autonomy-harness.github.io"` (not a secret).
 Browser calls from any other origin are rejected with
-`403 {"error":"origin_not_allowed"}`. For the `fah-console` Pages deployment,
+`403 {"error":"origin_not_allowed"}`; calls without an `Origin` header get
+`403 {"error":"origin_required"}`. For the `fah-console` Pages deployment,
 the browser origin is `https://free-autonomy-harness.github.io`, while the OAuth
 callback/`redirect_uri` is the full Pages path
 `https://free-autonomy-harness.github.io/fah-console/`. `ALLOWED_ORIGIN` stores

@@ -18,6 +18,35 @@ function quotedValue(key) {
   return match[1];
 }
 
+// The production browser origin of the fah-console Pages deployment. The
+// OAuth redirect_uri is https://free-autonomy-harness.github.io/fah-console/,
+// but ALLOWED_ORIGIN stores only the origin, without the path.
+const PRODUCTION_ORIGIN = "https://free-autonomy-harness.github.io";
+const PLACEHOLDER_ORIGIN = "https://app.example.com";
+
+// Exactly one https origin: no wildcard, credentials, path or trailing
+// slash, and never the old app.example.com placeholder.
+function isSingleHttpsOrigin(value) {
+  if (typeof value !== "string" || value.length === 0) {
+    return false;
+  }
+  if (value.includes("*") || value === PLACEHOLDER_ORIGIN) {
+    return false;
+  }
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
+  }
+  return (
+    url.protocol === "https:" &&
+    url.username === "" &&
+    url.password === "" &&
+    url.origin === value
+  );
+}
+
 test("wrangler.toml declares the worker entry point and a pinned compatibility date", () => {
   assert.equal(quotedValue("name"), "oauth-worker-tool");
 
@@ -38,7 +67,7 @@ test("wrangler.toml declares the worker entry point and a pinned compatibility d
   assert.match(active, /^workers_dev\s*=\s*true\s*$/m);
 });
 
-test("[vars] contains exactly one non-secret variable: a well-formed ALLOWED_ORIGIN", () => {
+test("[vars] contains exactly one non-secret variable: the production ALLOWED_ORIGIN", () => {
   const varsIndex = activeLines.findIndex((line) => line.trim() === "[vars]");
   assert.ok(varsIndex >= 0, "wrangler.toml must define a [vars] section");
 
@@ -54,18 +83,30 @@ test("[vars] contains exactly one non-secret variable: a well-formed ALLOWED_ORI
   }
   assert.deepEqual(varKeys, ["ALLOWED_ORIGIN"]);
 
-  // The committed value is an explicit placeholder
-  // (https://app.example.com); the README requires replacing it with the
-  // real production origin before deploying. Either way it must be a
-  // single https origin: no wildcard, credentials, path, or trailing slash.
+  // Pin the exact production origin: any other value (including the old
+  // app.example.com placeholder) makes the console's browser requests fail
+  // with 403 origin_not_allowed.
   const origin = quotedValue("ALLOWED_ORIGIN");
-  assert.equal(origin.includes("*"), false);
-  assert.equal(origin.endsWith("/"), false);
-  const url = new URL(origin);
-  assert.equal(url.protocol, "https:");
-  assert.equal(url.username, "");
-  assert.equal(url.password, "");
-  assert.equal(url.origin, origin);
+  assert.equal(origin, PRODUCTION_ORIGIN);
+
+  // And keep the shape strict: one https origin only, no wildcard,
+  // credentials, path, trailing slash, http, or placeholder.
+  assert.equal(isSingleHttpsOrigin(origin), true);
+  for (const rejected of [
+    "*",
+    "",
+    "http://free-autonomy-harness.github.io",
+    "https://free-autonomy-harness.github.io/",
+    "https://free-autonomy-harness.github.io/fah-console/",
+    "https://user:pass@free-autonomy-harness.github.io",
+    PLACEHOLDER_ORIGIN,
+  ]) {
+    assert.equal(
+      isSingleHttpsOrigin(rejected),
+      false,
+      `must reject ALLOWED_ORIGIN ${JSON.stringify(rejected)}`,
+    );
+  }
 });
 
 test("wrangler.toml contains no secret assignments", () => {

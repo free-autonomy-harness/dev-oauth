@@ -4,6 +4,7 @@ import test from "node:test";
 import worker from "../worker.js";
 
 const ALLOWED_ORIGIN = "https://app.example.com";
+const LOCAL_DEV_ORIGIN = "http://localhost:5173";
 const FAH_CONSOLE_CALLBACK_URL =
   "https://free-autonomy-harness.github.io/fah-console/";
 const CLIENT_ID = "test-client-id";
@@ -18,13 +19,22 @@ function environment(overrides = {}) {
   };
 }
 
-function exchangeRequest(body, origin = ALLOWED_ORIGIN, path = "/exchange") {
+function exchangeRequest(
+  body,
+  origin = ALLOWED_ORIGIN,
+  path = "/exchange",
+  contentType = "application/json",
+) {
+  const headers = {};
+  if (origin !== null) {
+    headers.Origin = origin;
+  }
+  if (contentType !== null) {
+    headers["Content-Type"] = contentType;
+  }
   return new Request(`https://worker.test${path}`, {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...(origin ? { Origin: origin } : {}),
-    },
+    headers,
     body: typeof body === "string" ? body : JSON.stringify(body),
   });
 }
@@ -36,15 +46,67 @@ function formExchangeRequest(
 ) {
   // Mirrors the console: fetch(..., { body: new URLSearchParams({...}) })
   // sends application/x-www-form-urlencoded.
-  return new Request(`https://worker.test${path}`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
-      ...(origin ? { Origin: origin } : {}),
+  return exchangeRequest(
+    typeof body === "string" ? body : new URLSearchParams(body).toString(),
+    origin,
+    path,
+    "application/x-www-form-urlencoded;charset=UTF-8",
+  );
+}
+
+// A streamed POST body: Node sends no Content-Length unless one is forced
+// through the headers, which is exactly what these tests need.
+function streamRequest(
+  chunks,
+  {
+    origin = ALLOWED_ORIGIN,
+    contentType = "application/json",
+    headers = {},
+  } = {},
+) {
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream({
+    start(controller) {
+      for (const chunk of chunks) {
+        controller.enqueue(
+          typeof chunk === "string" ? encoder.encode(chunk) : chunk,
+        );
+      }
+      controller.close();
     },
-    body:
-      typeof body === "string" ? body : new URLSearchParams(body),
   });
+  const requestHeaders = { "Content-Type": contentType, ...headers };
+  if (origin !== null) {
+    requestHeaders.Origin = origin;
+  }
+  return new Request("https://worker.test/exchange", {
+    method: "POST",
+    headers: requestHeaders,
+    body: stream,
+    duplex: "half",
+  });
+}
+
+// A valid exchange body padded with an ignored field to an exact byte size.
+function jsonBodyOfSize(totalBytes) {
+  const base = {
+    code: "boundary-code",
+    redirect_uri: FAH_CONSOLE_CALLBACK_URL,
+    pad: "",
+  };
+  const padLength = totalBytes - Buffer.byteLength(JSON.stringify(base));
+  assert.ok(padLength >= 0, `cannot build a ${totalBytes}-byte body`);
+  return JSON.stringify({ ...base, pad: "a".repeat(padLength) });
+}
+
+function splitBytes(text, chunkSize) {
+  const encoder = new TextEncoder();
+  const bytes = encoder.encode(text);
+  const chunks = [];
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    chunks.push(bytes.slice(offset, offset + chunkSize));
+  }
+  return chunks;
 }
 
 function mockFetch(response) {
@@ -79,9 +141,27 @@ function assertNoStore(response) {
   assert.equal(response.headers.get("Cache-Control"), "no-store");
 }
 
+function assertCors(response, origin = ALLOWED_ORIGIN) {
+  assert.equal(response.headers.get("Access-Control-Allow-Origin"), origin);
+  assert.equal(response.headers.get("Vary"), "Origin");
+}
+
+function assertNoCors(response) {
+  assert.equal(response.headers.get("Access-Control-Allow-Origin"), null);
+}
+
 function assertErrorDescription(body) {
   assert.equal(typeof body.error_description, "string");
   assert.notEqual(body.error_description.trim(), "");
+}
+
+async function assertTokenError(response, status, error) {
+  assert.equal(response.status, status);
+  assertNoStore(response);
+  const body = await response.json();
+  assert.equal(body.error, error);
+  assertErrorDescription(body);
+  return body;
 }
 
 test("POST /exchange exchanges a code for a GitHub access token", async (t) => {
@@ -109,10 +189,7 @@ test("POST /exchange exchanges a code for a GitHub access token", async (t) => {
     scope: "read:user",
   });
   assertNoStore(response);
-  assert.equal(
-    response.headers.get("Access-Control-Allow-Origin"),
-    ALLOWED_ORIGIN,
-  );
+  assertCors(response);
   assert.equal(fetchMock.calls.length, 1);
 
   const [call] = fetchMock.calls;
@@ -152,10 +229,7 @@ test("POST /exchange accepts form-encoded code and redirect_uri", async (t) => {
     scope: "read:user",
   });
   assertNoStore(response);
-  assert.equal(
-    response.headers.get("Access-Control-Allow-Origin"),
-    ALLOWED_ORIGIN,
-  );
+  assertCors(response);
   assert.equal(fetchMock.calls.length, 1);
 
   const [call] = fetchMock.calls;
@@ -179,7 +253,7 @@ test("POST /exchange rejects a bad code sent form-encoded", async (t) => {
   const response = await worker.fetch(
     formExchangeRequest({
       code: "expired-form-code",
-      redirect_uri: "https://app.example.com/auth/github/callback",
+      redirect_uri: FAH_CONSOLE_CALLBACK_URL,
     }),
     environment(),
   );
@@ -206,7 +280,7 @@ test("POST /exchange still accepts JSON (regression)", async (t) => {
   const response = await worker.fetch(
     exchangeRequest({
       code: "json-oauth-code",
-      redirect_uri: "https://app.example.com/auth/github/callback",
+      redirect_uri: FAH_CONSOLE_CALLBACK_URL,
     }),
     environment(),
   );
@@ -220,10 +294,7 @@ test("POST /exchange still accepts JSON (regression)", async (t) => {
   assert.equal(fetchMock.calls.length, 1);
   const body = new URLSearchParams(fetchMock.calls[0].options.body);
   assert.equal(body.get("code"), "json-oauth-code");
-  assert.equal(
-    body.get("redirect_uri"),
-    "https://app.example.com/auth/github/callback",
-  );
+  assert.equal(body.get("redirect_uri"), FAH_CONSOLE_CALLBACK_URL);
 
   const invalidJson = await worker.fetch(
     exchangeRequest("{not json"),
@@ -238,35 +309,85 @@ test("POST /exchange still accepts JSON (regression)", async (t) => {
   assert.equal(fetchMock.calls.length, 1);
 });
 
-test("POST /exchange falls back to text-parsing form data", async (t) => {
-  const fetchMock = mockFetch(
-    jsonResponse({ access_token: "gho_fallback_token" }),
+test("POST /exchange rejects unsupported Content-Types with 415", async (t) => {
+  const fetchMock = mockFetch(jsonResponse({ access_token: "unexpected" }));
+  t.after(() => fetchMock.restore());
+
+  const validBody = {
+    code: "oauth-code",
+    redirect_uri: FAH_CONSOLE_CALLBACK_URL,
+  };
+  const cases = [
+    ["no Content-Type", exchangeRequest(validBody, ALLOWED_ORIGIN, "/exchange", null)],
+    ["empty Content-Type", exchangeRequest(validBody, ALLOWED_ORIGIN, "/exchange", "")],
+    ["text/plain", exchangeRequest(validBody, ALLOWED_ORIGIN, "/exchange", "text/plain")],
+    ["application/xml", exchangeRequest(validBody, ALLOWED_ORIGIN, "/exchange", "application/xml")],
+    ["application/jsonx", exchangeRequest(validBody, ALLOWED_ORIGIN, "/exchange", "application/jsonx")],
+    ["application/json text", exchangeRequest(validBody, ALLOWED_ORIGIN, "/exchange", "application/json, text/plain")],
+    ["multipart/form-data", exchangeRequest(validBody, ALLOWED_ORIGIN, "/exchange", "multipart/form-data; boundary=x")],
+    ["text/json", exchangeRequest(validBody, ALLOWED_ORIGIN, "/exchange", "text/json")],
+  ];
+
+  for (const [name, request] of cases) {
+    const response = await worker.fetch(request, environment());
+    assert.equal(response.status, 415, name);
+    assertNoStore(response);
+    assertCors(response);
+    assert.deepEqual(
+      await response.json(),
+      {
+        error: "unsupported_media_type",
+        error_description:
+          "Content-Type must be application/json, application/x-www-form-urlencoded or application/*+json.",
+      },
+      name,
+    );
+  }
+  assert.equal(fetchMock.calls.length, 0);
+});
+
+test("POST /exchange accepts allowlisted media types with parameters", async (t) => {
+  const fetchMock = mockFetch(() =>
+    jsonResponse({ access_token: "gho_media_type_token" }),
   );
   t.after(() => fetchMock.restore());
 
-  const formBody = new URLSearchParams({
-    code: "fallback-code",
-    redirect_uri: "https://app.example.com/auth/github/callback",
-  }).toString();
-  const response = await worker.fetch(
-    new Request("https://worker.test/exchange", {
-      method: "POST",
-      headers: {
-        "Content-Type": "text/plain",
-        Origin: ALLOWED_ORIGIN,
-      },
-      body: formBody,
-    }),
-    environment(),
-  );
+  const cases = [
+    [
+      "application/json; charset=utf-8",
+      exchangeRequest(
+        { code: "media-code", redirect_uri: FAH_CONSOLE_CALLBACK_URL },
+        ALLOWED_ORIGIN,
+        "/exchange",
+        "application/json; charset=utf-8",
+      ),
+    ],
+    [
+      "application/x-www-form-urlencoded;charset=UTF-8",
+      formExchangeRequest({
+        code: "media-code",
+        redirect_uri: FAH_CONSOLE_CALLBACK_URL,
+      }),
+    ],
+    [
+      "application/vnd.api+json",
+      exchangeRequest(
+        { code: "media-code", redirect_uri: FAH_CONSOLE_CALLBACK_URL },
+        ALLOWED_ORIGIN,
+        "/exchange",
+        "application/vnd.api+json",
+      ),
+    ],
+  ];
 
-  assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), {
-    access_token: "gho_fallback_token",
-  });
-  assert.equal(fetchMock.calls.length, 1);
-  const body = new URLSearchParams(fetchMock.calls[0].options.body);
-  assert.equal(body.get("code"), "fallback-code");
+  for (const [name, request] of cases) {
+    fetchMock.calls.length = 0;
+    const response = await worker.fetch(request, environment());
+    assert.equal(response.status, 200, name);
+    assert.equal(fetchMock.calls.length, 1, name);
+    const body = new URLSearchParams(fetchMock.calls[0].options.body);
+    assert.equal(body.get("code"), "media-code", name);
+  }
 });
 
 test("POST /exchange rejects missing code or redirect_uri", async (t) => {
@@ -277,15 +398,17 @@ test("POST /exchange rejects missing code or redirect_uri", async (t) => {
     ["form without redirect_uri", formExchangeRequest({ code: "abc" })],
     [
       "form without code",
-      formExchangeRequest({
-        redirect_uri: "https://app.example.com/auth/github/callback",
-      }),
+      formExchangeRequest({ redirect_uri: FAH_CONSOLE_CALLBACK_URL }),
     ],
-    ["form with blank code", formExchangeRequest({ code: "  ", redirect_uri: "https://app.example.com/auth/github/callback" })],
-    ["JSON without code", exchangeRequest({ redirect_uri: "https://app.example.com/auth/github/callback" })],
+    [
+      "JSON without code",
+      exchangeRequest({ redirect_uri: FAH_CONSOLE_CALLBACK_URL }),
+    ],
     ["JSON without redirect_uri", exchangeRequest({ code: "abc" })],
     ["JSON empty object", exchangeRequest({})],
     ["empty form body", formExchangeRequest("")],
+    ["JSON null code", exchangeRequest({ code: null, redirect_uri: FAH_CONSOLE_CALLBACK_URL })],
+    ["JSON null redirect_uri", exchangeRequest({ code: "abc", redirect_uri: null })],
   ];
 
   for (const [name, request] of cases) {
@@ -300,6 +423,227 @@ test("POST /exchange rejects missing code or redirect_uri", async (t) => {
       name,
     );
     assertNoStore(response);
+    assertCors(response);
+  }
+  assert.equal(fetchMock.calls.length, 0);
+});
+
+test("POST /exchange rejects invalid code values without trimming", async (t) => {
+  let handler = () => jsonResponse({ access_token: "unexpected" });
+  const fetchMock = mockFetch(() => handler());
+  t.after(() => fetchMock.restore());
+
+  const invalidCodes = [
+    ["empty", ""],
+    ["space", " "],
+    ["leading space", " abc"],
+    ["trailing space", "abc "],
+    ["inner space", "ab c"],
+    ["tab", "ab\tc"],
+    ["newline", "abc\n"],
+    ["non-ASCII", "café"],
+    ["257 characters", "a".repeat(257)],
+    ["number", 42],
+    ["array", ["abc"]],
+    ["object", { value: "abc" }],
+    ["boolean", true],
+  ];
+
+  for (const [name, code] of invalidCodes) {
+    fetchMock.calls.length = 0;
+    const response = await worker.fetch(
+      exchangeRequest({ code, redirect_uri: FAH_CONSOLE_CALLBACK_URL }),
+      environment(),
+    );
+    assert.equal(response.status, 400, name);
+    assertNoStore(response);
+    assertCors(response);
+    assert.deepEqual(
+      await response.json(),
+      {
+        error: "invalid_code",
+        error_description:
+          "code must be 1-256 printable ASCII characters without spaces.",
+      },
+      name,
+    );
+    assert.equal(fetchMock.calls.length, 0, name);
+  }
+
+  // The same rules apply to form-encoded input.
+  for (const [name, body] of [
+    ["form empty code", { code: "", redirect_uri: FAH_CONSOLE_CALLBACK_URL }],
+    ["form blank code", { code: "  ", redirect_uri: FAH_CONSOLE_CALLBACK_URL }],
+  ]) {
+    const response = await worker.fetch(
+      formExchangeRequest(body),
+      environment(),
+    );
+    assert.equal(response.status, 400, name);
+    assert.deepEqual(
+      (await response.json()).error,
+      "invalid_code",
+      name,
+    );
+  }
+
+  // A 256-character printable code is still accepted.
+  handler = () => jsonResponse({ access_token: "gho_long_code_token" });
+  fetchMock.calls.length = 0;
+  const response = await worker.fetch(
+    exchangeRequest({
+      code: "a".repeat(256),
+      redirect_uri: FAH_CONSOLE_CALLBACK_URL,
+    }),
+    environment(),
+  );
+  assert.equal(response.status, 200);
+  assert.equal(
+    new URLSearchParams(fetchMock.calls[0].options.body).get("code"),
+    "a".repeat(256),
+  );
+});
+
+test("POST /exchange rejects invalid redirect_uri values", async (t) => {
+  const fetchMock = mockFetch(jsonResponse({ access_token: "unexpected" }));
+  t.after(() => fetchMock.restore());
+
+  const tooLong = `https://example.com/${"a".repeat(2049 - "https://example.com/".length)}`;
+  const invalidRedirects = [
+    ["empty", ""],
+    ["relative path", "/callback"],
+    ["bare host", "example.com/callback"],
+    ["ftp", "ftp://example.com/callback"],
+    ["javascript", "javascript:alert(1)"],
+    ["data", "data:text/html,<h1>x</h1>"],
+    ["userinfo", "https://user:pass@example.com/callback"],
+    ["at-sign userinfo", "https://user@example.com/callback"],
+    ["fragment", "https://example.com/callback#frag"],
+    ["empty fragment marker", "https://example.com/callback#"],
+    ["http non-loopback", "http://evil.example.com/callback"],
+    ["space", "https://exa mple.com/callback"],
+    ["control", "https://example.com/ca\nllback"],
+    ["2049 characters", tooLong],
+    ["number", 42],
+    ["array", ["https://example.com/"]],
+  ];
+
+  for (const [name, redirectUri] of invalidRedirects) {
+    fetchMock.calls.length = 0;
+    const response = await worker.fetch(
+      exchangeRequest({ code: "oauth-code", redirect_uri: redirectUri }),
+      environment(),
+    );
+    assert.equal(response.status, 400, name);
+    assertNoStore(response);
+    assertCors(response);
+    assert.deepEqual(
+      await response.json(),
+      {
+        error: "invalid_redirect_uri",
+        error_description:
+          "redirect_uri must be an absolute http(s) URL of at most 2048 characters without userinfo, fragment, spaces or control characters.",
+      },
+      name,
+    );
+    assert.equal(fetchMock.calls.length, 0, name);
+  }
+});
+
+test("POST /exchange accepts loopback http and https console redirect_uris", async (t) => {
+  const fetchMock = mockFetch(() =>
+    jsonResponse({ access_token: "gho_redirect_token" }),
+  );
+  t.after(() => fetchMock.restore());
+
+  const accepted = [
+    "http://localhost:8787/callback",
+    "http://127.0.0.1:8787/",
+    "http://[::1]:8787/",
+    FAH_CONSOLE_CALLBACK_URL,
+    "https://free-autonomy-harness.github.io/fah-console/?code=1&state=x",
+    "https://example.com/callback?query=ok",
+    // Exactly the 2048-character limit is still accepted.
+    `https://example.com/${"a".repeat(2048 - "https://example.com/".length)}`,
+  ];
+
+  for (const redirectUri of accepted) {
+    fetchMock.calls.length = 0;
+    const response = await worker.fetch(
+      exchangeRequest({ code: "oauth-code", redirect_uri: redirectUri }),
+      environment(),
+    );
+    assert.equal(response.status, 200, redirectUri);
+    const body = new URLSearchParams(fetchMock.calls[0].options.body);
+    assert.equal(body.get("redirect_uri"), redirectUri);
+  }
+});
+
+test("POST /exchange rejects duplicate form parameters", async (t) => {
+  const fetchMock = mockFetch(jsonResponse({ access_token: "unexpected" }));
+  t.after(() => fetchMock.restore());
+
+  const cases = [
+    [
+      "duplicate code",
+      `code=first&code=second&redirect_uri=${encodeURIComponent(FAH_CONSOLE_CALLBACK_URL)}`,
+      "code",
+    ],
+    [
+      "duplicate redirect_uri",
+      `code=abc&redirect_uri=${encodeURIComponent(FAH_CONSOLE_CALLBACK_URL)}&redirect_uri=${encodeURIComponent(FAH_CONSOLE_CALLBACK_URL)}`,
+      "redirect_uri",
+    ],
+  ];
+
+  for (const [name, body, duplicate] of cases) {
+    const response = await worker.fetch(
+      formExchangeRequest(body),
+      environment(),
+    );
+    assert.equal(response.status, 400, name);
+    assertNoStore(response);
+    assertCors(response);
+    assert.deepEqual(
+      await response.json(),
+      {
+        error: "duplicate_parameter",
+        error_description: `Duplicate parameter: ${duplicate}.`,
+      },
+      name,
+    );
+  }
+  assert.equal(fetchMock.calls.length, 0);
+});
+
+test("POST /exchange rejects JSON bodies that are not objects", async (t) => {
+  const fetchMock = mockFetch(jsonResponse({ access_token: "unexpected" }));
+  t.after(() => fetchMock.restore());
+
+  const cases = [
+    ["array", "[]"],
+    ["array with fields", '["code","redirect_uri"]'],
+    ["string", '"code=abc"'],
+    ["number", "42"],
+    ["boolean", "true"],
+    ["null", "null"],
+  ];
+
+  for (const [name, body] of cases) {
+    const response = await worker.fetch(
+      exchangeRequest(body),
+      environment(),
+    );
+    assert.equal(response.status, 400, name);
+    assertNoStore(response);
+    assert.deepEqual(
+      await response.json(),
+      {
+        error: "invalid_request_body",
+        error_description: "Request body must be a JSON object.",
+      },
+      name,
+    );
   }
   assert.equal(fetchMock.calls.length, 0);
 });
@@ -316,7 +660,7 @@ test("POST /exchange rejects a bad GitHub authorization code", async (t) => {
   const response = await worker.fetch(
     exchangeRequest({
       code: "expired-code",
-      redirect_uri: "https://app.example.com/auth/github/callback",
+      redirect_uri: FAH_CONSOLE_CALLBACK_URL,
     }),
     environment(),
   );
@@ -330,25 +674,173 @@ test("POST /exchange rejects a bad GitHub authorization code", async (t) => {
   assert.equal(fetchMock.calls.length, 1);
 });
 
-test("POST /exchange fails closed when the client secret is missing", async (t) => {
+test("POST /exchange fails closed when client credentials are missing", async (t) => {
   const fetchMock = mockFetch(jsonResponse({ access_token: "unexpected" }));
   t.after(() => fetchMock.restore());
 
-  const response = await worker.fetch(
-    exchangeRequest({
-      code: "oauth-code",
-      redirect_uri: "https://app.example.com/auth/github/callback",
-    }),
-    environment({ GITHUB_CLIENT_SECRET: undefined }),
-  );
+  for (const overrides of [
+    { GITHUB_CLIENT_SECRET: undefined },
+    { GITHUB_CLIENT_ID: undefined },
+    { GITHUB_CLIENT_ID: "" },
+  ]) {
+    fetchMock.calls.length = 0;
+    const response = await worker.fetch(
+      exchangeRequest({
+        code: "oauth-code",
+        redirect_uri: FAH_CONSOLE_CALLBACK_URL,
+      }),
+      environment(overrides),
+    );
 
-  assert.equal(response.status, 500);
-  assert.deepEqual(await response.json(), {
-    error: "server_misconfigured",
-    error_description: "Server is not configured.",
-  });
-  assertNoStore(response);
+    assert.equal(response.status, 500, JSON.stringify(overrides));
+    assert.deepEqual(await response.json(), {
+      error: "server_misconfigured",
+      error_description: "Server is not configured.",
+    });
+    assertNoStore(response);
+    assert.equal(fetchMock.calls.length, 0);
+  }
+});
+
+test("POST /exchange requires an exact allowed Origin", async (t) => {
+  const fetchMock = mockFetch(jsonResponse({ access_token: "unexpected" }));
+  t.after(() => fetchMock.restore());
+
+  const validBody = {
+    code: "oauth-code",
+    redirect_uri: FAH_CONSOLE_CALLBACK_URL,
+  };
+
+  const missing = await worker.fetch(
+    exchangeRequest(validBody, null),
+    environment(),
+  );
+  await assertTokenError(missing, 403, "origin_required");
+  assertNoCors(missing);
+
+  const cases = [
+    ["literal null", "null"],
+    ["foreign origin", "https://attacker.example.com"],
+    ["trailing slash", `${ALLOWED_ORIGIN}/`],
+    ["path", `${ALLOWED_ORIGIN}/path`],
+    ["case mismatch", ALLOWED_ORIGIN.toUpperCase()],
+    ["two origins", `${ALLOWED_ORIGIN}, https://attacker.example.com`],
+  ];
+  for (const [name, origin] of cases) {
+    const response = await worker.fetch(
+      exchangeRequest(validBody, origin),
+      environment(),
+    );
+    await assertTokenError(response, 403, "origin_not_allowed");
+    assertNoCors(response);
+    assert.equal(fetchMock.calls.length, 0, name);
+  }
+
+  // OPTIONS follows the same Origin rules.
+  const optionsMissing = await worker.fetch(
+    new Request("https://worker.test/exchange", { method: "OPTIONS" }),
+    environment(),
+  );
+  await assertTokenError(optionsMissing, 403, "origin_required");
+
+  const optionsForeign = await worker.fetch(
+    new Request("https://worker.test/exchange", {
+      method: "OPTIONS",
+      headers: { Origin: "https://attacker.example.com" },
+    }),
+    environment(),
+  );
+  await assertTokenError(optionsForeign, 403, "origin_not_allowed");
+});
+
+test("an invalid ALLOWED_ORIGIN is a 500 server_misconfigured", async (t) => {
+  const fetchMock = mockFetch(jsonResponse({ access_token: "unexpected" }));
+  t.after(() => fetchMock.restore());
+
+  const validBody = {
+    code: "oauth-code",
+    redirect_uri: FAH_CONSOLE_CALLBACK_URL,
+  };
+  const invalidOrigins = [
+    ["missing", undefined],
+    ["empty", ""],
+    ["wildcard", "*"],
+    ["trailing slash", `${ALLOWED_ORIGIN}/`],
+    ["path", `${ALLOWED_ORIGIN}/fah-console/`],
+    ["http non-localhost", "http://app.example.com"],
+    ["literal null", "null"],
+    ["two origins", `${ALLOWED_ORIGIN},https://other.example.com`],
+    ["credentials", "https://user:pass@app.example.com"],
+    ["query", `${ALLOWED_ORIGIN}?x=1`],
+    ["fragment", `${ALLOWED_ORIGIN}#frag`],
+    ["non-http scheme", "ws://app.example.com"],
+    ["not a url", "app.example.com"],
+  ];
+
+  for (const [name, value] of invalidOrigins) {
+    const response = await worker.fetch(
+      exchangeRequest(validBody, ALLOWED_ORIGIN),
+      environment({ ALLOWED_ORIGIN: value }),
+    );
+    assert.equal(response.status, 500, name);
+    assertNoStore(response);
+    assertNoCors(response);
+    assert.deepEqual(
+      await response.json(),
+      {
+        error: "server_misconfigured",
+        error_description: "Server is not configured.",
+      },
+      name,
+    );
+  }
+
+  // Preflight fails closed on a broken configuration too.
+  const options = await worker.fetch(
+    new Request("https://worker.test/exchange", {
+      method: "OPTIONS",
+      headers: { Origin: ALLOWED_ORIGIN },
+    }),
+    environment({ ALLOWED_ORIGIN: `${ALLOWED_ORIGIN}/` }),
+  );
+  await assertTokenError(options, 500, "server_misconfigured");
   assert.equal(fetchMock.calls.length, 0);
+});
+
+test("a localhost http ALLOWED_ORIGIN is accepted for local development", async (t) => {
+  const fetchMock = mockFetch(
+    jsonResponse({ access_token: "gho_local_dev_token" }),
+  );
+  t.after(() => fetchMock.restore());
+
+  const response = await worker.fetch(
+    exchangeRequest(
+      { code: "local-code", redirect_uri: "http://localhost:5173/callback" },
+      LOCAL_DEV_ORIGIN,
+    ),
+    environment({ ALLOWED_ORIGIN: LOCAL_DEV_ORIGIN }),
+  );
+  assert.equal(response.status, 200);
+  assertCors(response, LOCAL_DEV_ORIGIN);
+
+  const preflight = await worker.fetch(
+    new Request("https://worker.test/exchange", {
+      method: "OPTIONS",
+      headers: { Origin: LOCAL_DEV_ORIGIN },
+    }),
+    environment({ ALLOWED_ORIGIN: LOCAL_DEV_ORIGIN }),
+  );
+  assert.equal(preflight.status, 204);
+  assertCors(preflight, LOCAL_DEV_ORIGIN);
+});
+
+test("GET /health stays 200 when ALLOWED_ORIGIN is invalid", async () => {
+  const response = await worker.fetch(
+    new Request("https://worker.test/health"),
+    environment({ ALLOWED_ORIGIN: `${ALLOWED_ORIGIN}/` }),
+  );
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { status: "ok" });
 });
 
 test("CORS preflight allows only the exact configured origin", async (t) => {
@@ -365,11 +857,7 @@ test("CORS preflight allows only the exact configured origin", async (t) => {
 
   assert.equal(allowed.status, 204);
   assertNoStore(allowed);
-  assert.equal(
-    allowed.headers.get("Access-Control-Allow-Origin"),
-    ALLOWED_ORIGIN,
-  );
-  assert.equal(allowed.headers.get("Vary"), "Origin");
+  assertCors(allowed);
 
   const rejected = await worker.fetch(
     new Request("https://worker.test/exchange", {
@@ -380,7 +868,7 @@ test("CORS preflight allows only the exact configured origin", async (t) => {
   );
 
   assert.equal(rejected.status, 403);
-  assert.equal(rejected.headers.get("Access-Control-Allow-Origin"), null);
+  assertNoCors(rejected);
   assert.deepEqual(await rejected.json(), {
     error: "origin_not_allowed",
     error_description: "Origin is not allowed.",
@@ -391,7 +879,7 @@ test("CORS preflight allows only the exact configured origin", async (t) => {
     exchangeRequest(
       {
         code: "oauth-code",
-        redirect_uri: "https://app.example.com/auth/github/callback",
+        redirect_uri: FAH_CONSOLE_CALLBACK_URL,
       },
       "https://attacker.example.com",
     ),
@@ -399,10 +887,7 @@ test("CORS preflight allows only the exact configured origin", async (t) => {
   );
 
   assert.equal(postFromRejectedOrigin.status, 403);
-  assert.equal(
-    postFromRejectedOrigin.headers.get("Access-Control-Allow-Origin"),
-    null,
-  );
+  assertNoCors(postFromRejectedOrigin);
   assert.equal(fetchMock.calls.length, 0);
 });
 
@@ -420,8 +905,13 @@ test("GET /health does not call GitHub", async (t) => {
   assert.equal(fetchMock.calls.length, 0);
 });
 
-test("the Worker never logs or returns the client secret", async (t) => {
-  const fetchMock = mockFetch(new Error("upstream failure"));
+test("the Worker never logs codes, tokens or secrets", async (t) => {
+  const fetchMock = mockFetch(
+    jsonResponse({
+      access_token: "gho_token_that_must_never_be_logged",
+      token_type: "bearer",
+    }),
+  );
   t.after(() => fetchMock.restore());
 
   const originalConsole = {
@@ -441,22 +931,46 @@ test("the Worker never logs or returns the client secret", async (t) => {
     }
   });
 
-  const response = await worker.fetch(
+  const secretCode = "oauth-code-that-must-never-be-logged";
+  const success = await worker.fetch(
+    exchangeRequest({
+      code: secretCode,
+      redirect_uri: FAH_CONSOLE_CALLBACK_URL,
+    }),
+    environment(),
+  );
+  const successText = await success.text();
+  assert.equal(success.status, 200);
+  assert.equal(successText.includes(CLIENT_SECRET), false);
+  assert.equal(successText.includes(secretCode), false);
+  assert.equal(
+    successText.includes("gho_token_that_must_never_be_logged"),
+    true,
+    "the token itself is returned to the caller",
+  );
+
+  await worker.fetch(
     exchangeRequest(
-      {
-        code: "oauth-code",
-        redirect_uri: "https://app.example.com/auth/github/callback",
-      },
+      { code: "bad code", redirect_uri: FAH_CONSOLE_CALLBACK_URL },
       ALLOWED_ORIGIN,
     ),
     environment(),
   );
-  const responseText = await response.text();
-  const loggedText = JSON.stringify(logged);
+  await worker.fetch(
+    exchangeRequest({
+      code: "oauth-code",
+      redirect_uri: FAH_CONSOLE_CALLBACK_URL,
+    }),
+    environment({ GITHUB_CLIENT_SECRET: undefined }),
+  );
 
-  assert.equal(response.status, 502);
-  assert.equal(responseText.includes(CLIENT_SECRET), false);
+  const loggedText = JSON.stringify(logged);
   assert.equal(loggedText.includes(CLIENT_SECRET), false);
+  assert.equal(loggedText.includes(secretCode), false);
+  assert.equal(
+    loggedText.includes("gho_token_that_must_never_be_logged"),
+    false,
+  );
   assert.deepEqual(logged, []);
 });
 
@@ -476,7 +990,7 @@ test("POST /token and trailing-slash variants alias /exchange", async (t) => {
       exchangeRequest(
         {
           code: "alias-code",
-          redirect_uri: "https://app.example.com/auth/github/callback",
+          redirect_uri: FAH_CONSOLE_CALLBACK_URL,
         },
         ALLOWED_ORIGIN,
         path,
@@ -495,11 +1009,7 @@ test("POST /token and trailing-slash variants alias /exchange", async (t) => {
       path,
     );
     assertNoStore(response);
-    assert.equal(
-      response.headers.get("Access-Control-Allow-Origin"),
-      ALLOWED_ORIGIN,
-      path,
-    );
+    assertCors(response);
     assert.equal(fetchMock.calls.length, 1, path);
     const body = new URLSearchParams(fetchMock.calls[0].options.body);
     assert.equal(body.get("code"), "alias-code", path);
@@ -516,7 +1026,7 @@ test("POST /token accepts form-encoded code and redirect_uri (alias)", async (t)
     formExchangeRequest(
       {
         code: "token-form-code",
-        redirect_uri: "https://app.example.com/auth/github/callback",
+        redirect_uri: FAH_CONSOLE_CALLBACK_URL,
       },
       ALLOWED_ORIGIN,
       "/token/",
@@ -549,11 +1059,7 @@ test("OPTIONS preflight works on the /token alias and trailing slash", async (t)
 
     assert.equal(response.status, 204, path);
     assertNoStore(response);
-    assert.equal(
-      response.headers.get("Access-Control-Allow-Origin"),
-      ALLOWED_ORIGIN,
-      path,
-    );
+    assertCors(response);
   }
   assert.equal(fetchMock.calls.length, 0);
 });
@@ -573,11 +1079,7 @@ test("unknown routes return 404 with CORS only for the allowed origin", async (t
     error: "not_found",
     error_description: "Not found.",
   });
-  assert.equal(
-    allowed.headers.get("Access-Control-Allow-Origin"),
-    ALLOWED_ORIGIN,
-  );
-  assert.equal(allowed.headers.get("Vary"), "Origin");
+  assertCors(allowed);
 
   const rejected = await worker.fetch(
     new Request("https://worker.test/unknown", {
@@ -587,7 +1089,7 @@ test("unknown routes return 404 with CORS only for the allowed origin", async (t
     environment(),
   );
   assert.equal(rejected.status, 404);
-  assert.equal(rejected.headers.get("Access-Control-Allow-Origin"), null);
+  assertNoCors(rejected);
   assert.deepEqual(await rejected.json(), {
     error: "not_found",
     error_description: "Not found.",
@@ -598,7 +1100,18 @@ test("unknown routes return 404 with CORS only for the allowed origin", async (t
     environment(),
   );
   assert.equal(noOrigin.status, 404);
-  assert.equal(noOrigin.headers.get("Access-Control-Allow-Origin"), null);
+  assertNoCors(noOrigin);
+
+  // Routing comes before configuration: an unknown path is still a 404
+  // when ALLOWED_ORIGIN is invalid.
+  const badConfig = await worker.fetch(
+    new Request("https://worker.test/unknown", {
+      headers: { Origin: ALLOWED_ORIGIN },
+    }),
+    environment({ ALLOWED_ORIGIN: `${ALLOWED_ORIGIN}/` }),
+  );
+  assert.equal(badConfig.status, 404);
+  assertNoCors(badConfig);
   assert.equal(fetchMock.calls.length, 0);
 });
 
@@ -642,7 +1155,7 @@ test("GitHub error and error_description are passed through on /token", async (t
     exchangeRequest(
       {
         code: "expired-code",
-        redirect_uri: "https://app.example.com/auth/github/callback",
+        redirect_uri: FAH_CONSOLE_CALLBACK_URL,
       },
       ALLOWED_ORIGIN,
       "/token",
@@ -656,10 +1169,7 @@ test("GitHub error and error_description are passed through on /token", async (t
     error_description: "The code passed is incorrect or expired.",
   });
   assertNoStore(response);
-  assert.equal(
-    response.headers.get("Access-Control-Allow-Origin"),
-    ALLOWED_ORIGIN,
-  );
+  assertCors(response);
   assert.equal(fetchMock.calls.length, 1);
 });
 
@@ -670,7 +1180,7 @@ test("a GitHub error without error_description gets our own description", async 
   const response = await worker.fetch(
     exchangeRequest({
       code: "denied-code",
-      redirect_uri: "https://app.example.com/auth/github/callback",
+      redirect_uri: FAH_CONSOLE_CALLBACK_URL,
     }),
     environment(),
   );
@@ -706,7 +1216,7 @@ test("an empty or non-string access_token from GitHub is a 502", async (t) => {
       exchangeRequest(
         {
           code: "oauth-code",
-          redirect_uri: "https://app.example.com/auth/github/callback",
+          redirect_uri: FAH_CONSOLE_CALLBACK_URL,
         },
         ALLOWED_ORIGIN,
         "/token",
@@ -735,7 +1245,7 @@ test("token endpoint success and own errors carry no-store and error_description
 
   const validBody = {
     code: "oauth-code",
-    redirect_uri: "https://app.example.com/auth/github/callback",
+    redirect_uri: FAH_CONSOLE_CALLBACK_URL,
   };
 
   // Success.
@@ -824,7 +1334,7 @@ test("a failed GitHub response still passes through its error fields as 502", as
 
   const validBody = {
     code: "oauth-code",
-    redirect_uri: "https://app.example.com/auth/github/callback",
+    redirect_uri: FAH_CONSOLE_CALLBACK_URL,
   };
 
   let response = await worker.fetch(
@@ -865,14 +1375,160 @@ test("non-POST methods on the /token alias are 405 with CORS and no-store", asyn
 
   assert.equal(response.status, 405);
   assert.equal(response.headers.get("Allow"), "POST, OPTIONS");
-  assert.equal(
-    response.headers.get("Access-Control-Allow-Origin"),
-    ALLOWED_ORIGIN,
-  );
+  assertCors(response);
   assertNoStore(response);
   assert.deepEqual(await response.json(), {
     error: "method_not_allowed",
     error_description: "Method not allowed.",
   });
   assert.equal(fetchMock.calls.length, 0);
+
+  // Method routing comes before configuration and Origin checks.
+  const badConfig = await worker.fetch(
+    new Request("https://worker.test/token/", {
+      method: "GET",
+      headers: { Origin: ALLOWED_ORIGIN },
+    }),
+    environment({ ALLOWED_ORIGIN: `${ALLOWED_ORIGIN}/` }),
+  );
+  assert.equal(badConfig.status, 405);
+  assertNoCors(badConfig);
+  assertNoStore(badConfig);
+});
+
+test("POST /exchange rejects oversized bodies from Content-Length", async (t) => {
+  const fetchMock = mockFetch(() =>
+    jsonResponse({ access_token: "gho_size_token" }),
+  );
+  t.after(() => fetchMock.restore());
+
+  const oversized = jsonBodyOfSize(8193);
+  const response = await worker.fetch(
+    exchangeRequest(oversized),
+    environment(),
+  );
+  assert.equal(response.status, 413);
+  assertNoStore(response);
+  assertCors(response);
+  assert.deepEqual(await response.json(), {
+    error: "payload_too_large",
+    error_description: "Request body must not exceed 8192 bytes.",
+  });
+  assert.equal(fetchMock.calls.length, 0);
+
+  // Exactly 8192 bytes is allowed.
+  const boundary = jsonBodyOfSize(8192);
+  assert.equal(Buffer.byteLength(boundary), 8192);
+  const allowed = await worker.fetch(
+    exchangeRequest(boundary),
+    environment(),
+  );
+  assert.equal(allowed.status, 200);
+  assert.equal(fetchMock.calls.length, 1);
+});
+
+test("POST /exchange enforces the body limit while streaming", async (t) => {
+  const fetchMock = mockFetch(() =>
+    jsonResponse({ access_token: "gho_stream_token" }),
+  );
+  t.after(() => fetchMock.restore());
+
+  // No Content-Length at all: the running total must reject 8193 bytes.
+  const oversized = await worker.fetch(
+    streamRequest(splitBytes(jsonBodyOfSize(8193), 1024)),
+    environment(),
+  );
+  assert.equal(oversized.status, 413);
+  assertNoStore(oversized);
+  assertCors(oversized);
+  assert.deepEqual(await oversized.json(), {
+    error: "payload_too_large",
+    error_description: "Request body must not exceed 8192 bytes.",
+  });
+  assert.equal(fetchMock.calls.length, 0);
+
+  // Exactly 8192 bytes streams through.
+  const boundary = jsonBodyOfSize(8192);
+  const allowed = await worker.fetch(
+    streamRequest(splitBytes(boundary, 1000)),
+    environment(),
+  );
+  assert.equal(allowed.status, 200);
+  assert.equal(fetchMock.calls.length, 1);
+
+  // A Content-Length below the real size does not bypass the running total.
+  const lying = await worker.fetch(
+    streamRequest(splitBytes(jsonBodyOfSize(8193), 1024), {
+      headers: { "Content-Length": "10" },
+    }),
+    environment(),
+  );
+  assert.equal(lying.status, 413);
+  assert.deepEqual(await lying.json(), {
+    error: "payload_too_large",
+    error_description: "Request body must not exceed 8192 bytes.",
+  });
+  assert.equal(fetchMock.calls.length, 1);
+});
+
+test("POST /exchange rejects an invalid Content-Length", async (t) => {
+  const fetchMock = mockFetch(jsonResponse({ access_token: "unexpected" }));
+  t.after(() => fetchMock.restore());
+
+  for (const value of ["abc", "-1", "1.5", "8192abc"]) {
+    const response = await worker.fetch(
+      new Request("https://worker.test/exchange", {
+        method: "POST",
+        headers: {
+          Origin: ALLOWED_ORIGIN,
+          "Content-Type": "application/json",
+          "Content-Length": value,
+        },
+        body: "{}",
+      }),
+      environment(),
+    );
+    assert.equal(response.status, 400, value);
+    assertNoStore(response);
+    assert.deepEqual(
+      await response.json(),
+      {
+        error: "invalid_content_length",
+        error_description: "Content-Length must be a non-negative integer.",
+      },
+      value,
+    );
+  }
+  assert.equal(fetchMock.calls.length, 0);
+});
+
+test("error responses from an allowed origin keep CORS headers", async (t) => {
+  const fetchMock = mockFetch(jsonResponse({ access_token: "unexpected" }));
+  t.after(() => fetchMock.restore());
+
+  const validBody = {
+    code: "oauth-code",
+    redirect_uri: FAH_CONSOLE_CALLBACK_URL,
+  };
+  const cases = [
+    ["415", exchangeRequest(validBody, ALLOWED_ORIGIN, "/exchange", "text/plain")],
+    ["413 from Content-Length", exchangeRequest(jsonBodyOfSize(8193))],
+    ["413 from stream", streamRequest(splitBytes(jsonBodyOfSize(8193), 1024))],
+    ["400 invalid JSON", exchangeRequest("{not json")],
+    ["400 invalid code", exchangeRequest({ code: "bad code", redirect_uri: FAH_CONSOLE_CALLBACK_URL })],
+    ["400 invalid redirect_uri", exchangeRequest({ code: "abc", redirect_uri: "/relative" })],
+    [
+      "400 duplicate parameter",
+      formExchangeRequest(
+        `code=a&code=b&redirect_uri=${encodeURIComponent(FAH_CONSOLE_CALLBACK_URL)}`,
+      ),
+    ],
+  ];
+
+  for (const [name, request] of cases) {
+    const response = await worker.fetch(request, environment());
+    assert.notEqual(response.status, 200, name);
+    assertCors(response, ALLOWED_ORIGIN);
+    assertNoStore(response);
+  }
 });

@@ -91,17 +91,16 @@ The Worker needs three environment values. Only one of them is plain text:
 | `GITHUB_CLIENT_SECRET` | Worker secret (`wrangler secret put`) | GitHub OAuth App client secret. Never commit it. |
 | `ALLOWED_ORIGIN` | `[vars]` in `wrangler.toml` | The exact browser origin allowed to call the Worker: one `https` origin, no trailing slash, path, or wildcard. |
 
-`wrangler.toml` ships with the explicit placeholder
-`ALLOWED_ORIGIN = "https://app.example.com"`. That value is not a secret, but
-it is not your application origin: browser calls from any other origin are
-rejected with `403 {"error":"origin_not_allowed"}`. Replace it with the real
-production origin before deploying. For the `fah-console` Pages deployment,
+`wrangler.toml` commits the production origin
+`ALLOWED_ORIGIN = "https://free-autonomy-harness.github.io"` (not a secret).
+Browser calls from any other origin are rejected with
+`403 {"error":"origin_not_allowed"}`. For the `fah-console` Pages deployment,
 the browser origin is `https://free-autonomy-harness.github.io`, while the OAuth
 callback/`redirect_uri` is the full Pages path
 `https://free-autonomy-harness.github.io/fah-console/`. `ALLOWED_ORIGIN` stores
-only the origin, so it must not include `/fah-console/`. `[vars]` changes take
-effect on the next `wrangler deploy`; Worker secrets take effect immediately
-when set.
+only the origin, so it must not include `/fah-console/`. `[vars]` values are
+applied only by `wrangler deploy` (a change takes effect on the next deploy);
+Worker secrets take effect immediately when set.
 
 Missing or empty GitHub credentials fail closed: `POST /exchange` returns
 `500 {"error":"server_misconfigured"}` and never calls GitHub.
@@ -109,7 +108,7 @@ Missing or empty GitHub credentials fail closed: `POST /exchange` returns
 ### Local development
 
 For `npx wrangler dev`, create a local `.dev.vars` file (it is gitignored —
-never commit it) with placeholder or local-development values:
+never commit it) with dummy or local-development values:
 
 ```text
 GITHUB_CLIENT_ID=...
@@ -130,8 +129,9 @@ The tests are fully offline. They use Node's built-in test runner and replace
 dependencies. `test/config.test.js` additionally pins the shape of
 `wrangler.toml`: the `worker.js` entry point, a valid pinned
 `compatibility_date`, `workers_dev`, exactly one `[vars]` entry
-(`ALLOWED_ORIGIN`, committed as the `https://app.example.com` placeholder),
-no secret assignments, and `.gitignore`
+(`ALLOWED_ORIGIN` pinned to the production origin
+`https://free-autonomy-harness.github.io` and validated as a single `https`
+origin), no secret assignments, and `.gitignore`
 coverage for `.dev.vars` / `.wrangler/`.
 
 ```sh
@@ -163,12 +163,12 @@ Cloudflare account allowed to manage Workers.
    node --check worker.js
    ```
 
-3. Set the exact production origin in `wrangler.toml`, replacing the
-   placeholder (no trailing slash, no wildcard), e.g.:
+3. Confirm `ALLOWED_ORIGIN` in `wrangler.toml` is the exact production
+   origin (no trailing slash, no wildcard):
 
    ```toml
    [vars]
-   ALLOWED_ORIGIN = "https://app.example.org"
+   ALLOWED_ORIGIN = "https://free-autonomy-harness.github.io"
    ```
 
    In the GitHub OAuth App settings, set the Authorization callback URL to

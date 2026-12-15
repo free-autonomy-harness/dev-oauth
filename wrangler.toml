@@ -6,6 +6,6 @@ workers_dev = true
 # Plain-text (non-secret) variables only. Never put GITHUB_CLIENT_ID or
 # GITHUB_CLIENT_SECRET here: set them with `wrangler secret put` (see README).
 [vars]
-# PLACEHOLDER — replace with the exact production origin (https only, no
-# trailing slash, no path, no wildcard) before deploying, then redeploy.
-ALLOWED_ORIGIN = "https://app.example.com"
+# The exact production browser origin (https only, no trailing slash, no
+# path, no wildcard). [vars] changes only take effect on the next deploy.
+ALLOWED_ORIGIN = "https://free-autonomy-harness.github.io"

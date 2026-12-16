@@ -1879,11 +1879,12 @@ test("rate limit T14: strict IPv6/IPv4 parsing and /64 bucket keys", async (t) =
   const fetchMock = mockFetch(jsonResponse({ access_token: "unexpected" }));
   t.after(() => fetchMock.restore());
 
-  // [cf-connecting-ip, expected limiter key]. Unparseable and missing values
-  // fall into the shared "unknown" bucket (see T15/T16).
+  // [cf-connecting-ip, expected limiter key]. A null key means the value
+  // is missing/unparseable: the limiter must not be called at all and the
+  // request proceeds fail-open (see T15/T16).
   const cases = [
     ["203.0.113.7", "v4:203.0.113.7"],
-    ["203.0.113.007", "unknown"],
+    ["203.0.113.007", null],
     ["2001:DB8:0:1:aaaa:bbbb:cccc:dddd", "v6:2001:db8:0:1/64"],
     ["2001:db8:0:1::1", "v6:2001:db8:0:1/64"],
     ["2001:0db8:0000:0001::", "v6:2001:db8:0:1/64"],
@@ -1896,21 +1897,21 @@ test("rate limit T14: strict IPv6/IPv4 parsing and /64 bucket keys", async (t) =
     ["fe80::1%eth0", "v6:fe80:0:0:0/64"],
     ["fe80::1%eth1", "v6:fe80:0:0:0/64"],
     ["[2001:db8::1]", "v6:2001:db8:0:0/64"],
-    ["[2001:db8::1", "unknown"],
-    ["2001:db8::1]", "unknown"],
-    ["2001:db8::1::2", "unknown"],
-    ["2001:db8:::1", "unknown"],
-    [":::", "unknown"],
-    ["1:2:3:4:5:6:7", "unknown"],
-    ["1:2:3:4:5:6:7:8:9", "unknown"],
+    ["[2001:db8::1", null],
+    ["2001:db8::1]", null],
+    ["2001:db8::1::2", null],
+    ["2001:db8:::1", null],
+    [":::", null],
+    ["1:2:3:4:5:6:7", null],
+    ["1:2:3:4:5:6:7:8:9", null],
     ["1:2:3:4:5:6:192.0.2.1", "v6:1:2:3:4/64"],
-    ["1:2:3:4:5:6:192.0.2.1:7", "unknown"],
-    ["192.0.2.1::", "unknown"],
-    ["2001:db8::g", "unknown"],
-    ["[]", "unknown"],
-    ["not-an-ip", "unknown"],
-    ["", "unknown"],
-    [null, "unknown"],
+    ["1:2:3:4:5:6:192.0.2.1:7", null],
+    ["192.0.2.1::", null],
+    ["2001:db8::g", null],
+    ["[]", null],
+    ["not-an-ip", null],
+    ["", null],
+    [null, null],
   ];
 
   for (const [ip, expectedKey] of cases) {
@@ -1920,16 +1921,26 @@ test("rate limit T14: strict IPv6/IPv4 parsing and /64 bucket keys", async (t) =
       rateLimitedEnvironment(allowing.binding),
     );
     assert.equal(response.status, 400, String(ip));
-    assert.deepEqual(allowing.calls, [{ key: expectedKey }], String(ip));
+    assert.deepEqual(
+      allowing.calls,
+      expectedKey === null ? [] : [{ key: expectedKey }],
+      String(ip),
+    );
   }
   assert.equal(fetchMock.calls.length, 0);
 });
 
-test("rate limit T15/T16: invalid or missing IPs use the shared unknown bucket, which is limited", async (t) => {
+test("rate limit T15/T16: invalid or missing IPs fail open without calling the limiter", async (t) => {
   const fetchMock = mockFetch(jsonResponse({ access_token: "unexpected" }));
   t.after(() => fetchMock.restore());
 
-  // Allowing limiter: the request proceeds, keyed by the shared bucket.
+  const missingFields = {
+    error: "code_and_redirect_uri_required",
+    error_description: "code and redirect_uri are required.",
+  };
+
+  // Allowing limiter: with no usable key the limiter is never called and
+  // the request proceeds to normal validation (400 here, not 429).
   for (const ip of ["203.0.113.007", "garbage", null]) {
     const allowing = rateLimiter({ success: true });
     const response = await worker.fetch(
@@ -1937,23 +1948,24 @@ test("rate limit T15/T16: invalid or missing IPs use the shared unknown bucket, 
       rateLimitedEnvironment(allowing.binding),
     );
     assert.equal(response.status, 400, String(ip));
-    assert.deepEqual(allowing.calls, [{ key: "unknown" }], String(ip));
+    assert.deepEqual(await response.json(), missingFields, String(ip));
+    assert.deepEqual(allowing.calls, [], String(ip));
   }
 
-  // Denying limiter: the unknown bucket itself is rate limited (429), so a
-  // missing/unparseable cf-connecting-ip is not a bypass.
-  for (const ip of ["203.0.113.007", null]) {
+  // Denying limiter: a missing/unparseable cf-connecting-ip has no key, so
+  // the limiter is not called and the request still passes through (400).
+  for (const ip of ["203.0.113.007", "garbage", null]) {
     const denying = rateLimiter({ success: false });
     const response = await worker.fetch(
       rateLimitRequest({ ip }),
       rateLimitedEnvironment(denying.binding),
     );
-    assert.equal(response.status, 429, String(ip));
-    assert.deepEqual(await response.json(), RATE_LIMITED_BODY);
-    assert.deepEqual(denying.calls, [{ key: "unknown" }], String(ip));
+    assert.equal(response.status, 400, String(ip));
+    assert.deepEqual(await response.json(), missingFields, String(ip));
+    assert.deepEqual(denying.calls, [], String(ip));
   }
 
-  // ...but with no binding at all the limiter stays fail-open (T1).
+  // With no binding at all the limiter likewise stays fail-open (T1).
   const noBinding = await worker.fetch(
     rateLimitRequest({ ip: null }),
     environment(),

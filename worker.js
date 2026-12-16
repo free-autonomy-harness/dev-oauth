@@ -255,18 +255,19 @@ function rateLimitedResponse(origin) {
   });
 }
 
-// Fail-open: a missing/broken limiter, or any result other than an explicit
-// { success: false }, lets the request through. A request with no usable
-// client IP shares the single "unknown" bucket rather than bypassing the
-// limit. Never logs the key, an IP, or any header.
+// Fail-open: a missing/broken limiter, a missing/invalid client IP, or any
+// result other than an explicit { success: false } lets the request
+// through. Never logs the key, an IP, or any header.
 async function isRateLimited(request, env) {
   try {
     const limiter = env?.RATE_LIMITER;
     if (!limiter || typeof limiter.limit !== "function") {
       return false;
     }
-    const key =
-      rateLimitKey(request.headers.get("cf-connecting-ip")) ?? "unknown";
+    const key = rateLimitKey(request.headers.get("cf-connecting-ip"));
+    if (!key) {
+      return false;
+    }
     const result = await limiter.limit({ key });
     return result?.success === false;
   } catch {

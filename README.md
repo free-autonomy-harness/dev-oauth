@@ -112,12 +112,12 @@ check and before credentials, the body, and `Content-Type` are read; `GET`,
 `cf-connecting-ip` header (the only trusted source; forwarded headers are
 ignored): an IPv4 address as-is, or an IPv6 `/64` prefix (`v6:<h0>:<h1>:<h2>:<h3>/64`),
 with IPv4-mapped forms folded into the same `::/64` bucket and zone ids
-(`%eth0`) dropped. A missing or unparseable address shares a single
-`unknown` bucket, which is limited like any other bucket. The nominal limit
+(`%eth0`) dropped. A missing or unparseable address has no key: the limiter
+is not called and the request proceeds (fail-open). The nominal limit
 is 20 requests per 60 seconds per key; the Cloudflare counter is approximate
 and per-location, so the point at which `429` starts can be slightly above
-or below 20. The limiter fails open: with no `RATE_LIMITER` binding, or if
-the limiter throws or returns anything other than `{success: false}`, the
+or below 20. The limiter also fails open: with no `RATE_LIMITER` binding, or
+if the limiter throws or returns anything other than `{success: false}`, the
 request proceeds.
 
 Clients that sent no `Origin` header, or relied on the old fallback parsing of
@@ -164,7 +164,7 @@ one of the environment values is plain text:
 | `GITHUB_CLIENT_ID` | Worker secret (`wrangler secret put`) | GitHub OAuth App client ID. Never commit it. |
 | `GITHUB_CLIENT_SECRET` | Worker secret (`wrangler secret put`) | GitHub OAuth App client secret. Never commit it. |
 | `ALLOWED_ORIGIN` | `[vars]` in `wrangler.toml` | The exact browser origin allowed to call the Worker: one canonical `https` origin (or an `http://localhost` origin in local development), no path, trailing slash, wildcard or comma list. |
-| `RATE_LIMITER` | `[[ratelimits]]` in `wrangler.toml` | Simple rate limiter: nominally 20 requests per 60 seconds per key (IPv4 address, IPv6 `/64`, or the shared `unknown` bucket), approximate and per-location. Fails open when the binding is missing or broken. |
+| `RATE_LIMITER` | `[[ratelimits]]` in `wrangler.toml` | Simple rate limiter: nominally 20 requests per 60 seconds per key (IPv4 address or IPv6 `/64`), approximate and per-location. Fails open when the binding is missing or broken, or when `cf-connecting-ip` is missing/unparseable (no key, limiter not called). |
 
 The committed `namespace_id` in the `[[ratelimits]]` block is a provisional
 placeholder in valid format (a positive safe integer, not the documentation

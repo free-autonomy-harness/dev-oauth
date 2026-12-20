@@ -257,7 +257,9 @@ function rateLimitedResponse(origin) {
 
 // Fail-open: a missing/broken limiter, a missing/invalid client IP, or any
 // result other than an explicit { success: false } lets the request
-// through. Never logs the key, an IP, or any header.
+// through. Unusable IPs deliberately do not share an "unknown" bucket: one
+// parser mismatch would then starve every client behind it. Never logs the
+// key, an IP, or any header.
 async function isRateLimited(request, env) {
   try {
     const limiter = env?.RATE_LIMITER;

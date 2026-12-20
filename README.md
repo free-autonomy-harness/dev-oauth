@@ -113,7 +113,8 @@ check and before credentials, the body, and `Content-Type` are read; `GET`,
 ignored): an IPv4 address as-is, or an IPv6 `/64` prefix (`v6:<h0>:<h1>:<h2>:<h3>/64`),
 with IPv4-mapped forms folded into the same `::/64` bucket and zone ids
 (`%eth0`) dropped. A missing or unparseable address has no key: the limiter
-is not called and the request proceeds (fail-open). The nominal limit
+is not called and the request proceeds (fail-open), so one parser mismatch
+cannot funnel every client into a shared bucket. The nominal limit
 is 20 requests per 60 seconds per key; the Cloudflare counter is approximate
 and per-location, so the point at which `429` starts can be slightly above
 or below 20. The limiter also fails open: with no `RATE_LIMITER` binding, or

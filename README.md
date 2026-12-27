@@ -107,7 +107,8 @@ The Worker's own error codes:
 | `415` | `unsupported_media_type` | `Content-Type` is not allowlisted. |
 | `429` | `rate_limited` | Too many requests: per-IP limit exceeded on a `POST` token path. Carries `Retry-After: 60`. |
 | `500` | `server_misconfigured` | `ALLOWED_ORIGIN` is invalid, or GitHub credentials are missing. |
-| `502` | `github_unavailable` / `github_oauth_error` / `github_invalid_response` / `github_upstream_error` | GitHub could not be reached (including a 10s timeout), returned an OAuth error without a usable `error`, or answered unusably. |
+| `400` | `github_oauth_error` | GitHub answered 200 with an OAuth error field but no usable `error` string. |
+| `502` | `github_unavailable` / `github_oauth_error` / `github_invalid_response` / `github_upstream_error` | GitHub could not be reached (including a 10s timeout), returned an OAuth error without a usable `error`, or answered unusably (the same OAuth-error code maps to 502 when GitHub itself answered non-2xx). |
 
 Rate limiting applies only to `POST` requests on the token paths
 (`/exchange`, `/exchange/`, `/token`, `/token/`), after the foreign-Origin

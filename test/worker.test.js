@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import worker from "../worker.js";
+import worker, { githubTimeoutMs } from "../worker.js";
 
 const ALLOWED_ORIGIN = "https://app.example.com";
 const LOCAL_DEV_ORIGIN = "http://localhost:5173";
@@ -1417,6 +1417,16 @@ test("a failed GitHub response still passes through its error fields as 502", as
     error_description: "GitHub returned an unexpected error.",
   });
   assertNoStore(response);
+});
+
+test("githubTimeoutMs accepts only safe integers in 1..60000 and defaults to 10s", () => {
+  assert.equal(githubTimeoutMs({}), 10000);
+  assert.equal(githubTimeoutMs({ GITHUB_TIMEOUT_MS: "1" }), 1);
+  assert.equal(githubTimeoutMs({ GITHUB_TIMEOUT_MS: "60000" }), 60000);
+  assert.equal(githubTimeoutMs({ GITHUB_TIMEOUT_MS: 25 }), 25);
+  for (const bad of ["0", "60001", "abc", "", "-5", "2.5", "99999999999999999999", null, undefined, true]) {
+    assert.equal(githubTimeoutMs({ GITHUB_TIMEOUT_MS: bad }), 10000, `bad value ${String(bad)}`);
+  }
 });
 
 test("POST /exchange passes an abort signal with a bounded timeout to GitHub fetch", async (t) => {

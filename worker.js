@@ -23,7 +23,7 @@ const MAX_REDIRECT_URI_LENGTH = 2048;
 const GITHUB_TIMEOUT_MS = 10_000;
 const MAX_GITHUB_TIMEOUT_MS = 60_000;
 
-function githubTimeoutMs(env) {
+export function githubTimeoutMs(env) {
   const value = env?.GITHUB_TIMEOUT_MS;
   const parsed =
     typeof value === "number"
@@ -546,7 +546,26 @@ async function handleExchange(request, env, headers) {
     );
   }
 
-  const githubSignal = AbortSignal.timeout(githubTimeoutMs(env));
+  // Ref-таймер + AbortController вместо AbortSignal.timeout: у unref-таймера
+  // Node 22 event loop завершается раньше срабатывания abort (тесты CI
+  // отменялись), а clearTimeout в finally не оставляет висящих таймеров.
+  const githubAbort = new AbortController();
+  const githubTimer = setTimeout(
+    () =>
+      githubAbort.abort(
+        new DOMException("The operation was aborted.", "TimeoutError"),
+      ),
+    githubTimeoutMs(env),
+  );
+  const githubSignal = githubAbort.signal;
+  try {
+    return await exchangeWithGithub(env, code, redirectUri, githubSignal, headers);
+  } finally {
+    clearTimeout(githubTimer);
+  }
+}
+
+async function exchangeWithGithub(env, code, redirectUri, githubSignal, headers) {
   const githubTimeoutResponse = () =>
     tokenErrorResponse(
       "github_unavailable",

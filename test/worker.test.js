@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import worker from "../worker.js";
+import worker, { githubTimeoutMs } from "../worker.js";
 
 const ALLOWED_ORIGIN = "https://app.example.com";
 const LOCAL_DEV_ORIGIN = "http://localhost:5173";
@@ -640,16 +640,18 @@ test("POST /exchange rejects duplicate form parameters", async (t) => {
     [
       "duplicate code",
       `code=first&code=second&redirect_uri=${encodeURIComponent(FAH_CONSOLE_CALLBACK_URL)}`,
-      "code",
     ],
     [
       "duplicate redirect_uri",
       `code=abc&redirect_uri=${encodeURIComponent(FAH_CONSOLE_CALLBACK_URL)}&redirect_uri=${encodeURIComponent(FAH_CONSOLE_CALLBACK_URL)}`,
-      "redirect_uri",
+    ],
+    [
+      "duplicate arbitrary key with control characters and secret-like text",
+      `code=abc&redirect_uri=${encodeURIComponent(FAH_CONSOLE_CALLBACK_URL)}&%0d%0aghp_secr%00et=1&%0d%0aghp_secr%00et=2`,
     ],
   ];
 
-  for (const [name, body, duplicate] of cases) {
+  for (const [name, body] of cases) {
     const response = await worker.fetch(
       formExchangeRequest(body),
       environment(),
@@ -657,14 +659,17 @@ test("POST /exchange rejects duplicate form parameters", async (t) => {
     assert.equal(response.status, 400, name);
     assertNoStore(response);
     assertCors(response);
+    const parsedBody = await response.json();
     assert.deepEqual(
-      await response.json(),
+      parsedBody,
       {
         error: "duplicate_parameter",
-        error_description: `Duplicate parameter: ${duplicate}.`,
+        error_description: "Duplicate form parameter.",
       },
       name,
     );
+    assert.ok(!JSON.stringify(parsedBody).includes("ghp_secr"), name);
+    assert.ok(!JSON.stringify(parsedBody).includes("\r"), name);
   }
   assert.equal(fetchMock.calls.length, 0);
 });
@@ -1412,6 +1417,119 @@ test("a failed GitHub response still passes through its error fields as 502", as
     error_description: "GitHub returned an unexpected error.",
   });
   assertNoStore(response);
+});
+
+test("githubTimeoutMs accepts only safe integers in 1..60000 and defaults to 10s", () => {
+  assert.equal(githubTimeoutMs({}), 10000);
+  assert.equal(githubTimeoutMs({ GITHUB_TIMEOUT_MS: "1" }), 1);
+  assert.equal(githubTimeoutMs({ GITHUB_TIMEOUT_MS: "60000" }), 60000);
+  assert.equal(githubTimeoutMs({ GITHUB_TIMEOUT_MS: 25 }), 25);
+  for (const bad of ["0", "60001", "abc", "", "-5", "2.5", "99999999999999999999", null, undefined, true]) {
+    assert.equal(githubTimeoutMs({ GITHUB_TIMEOUT_MS: bad }), 10000, `bad value ${String(bad)}`);
+  }
+});
+
+test("POST /exchange passes an abort signal with a bounded timeout to GitHub fetch", async (t) => {
+  const fetchMock = mockFetch(jsonResponse({ access_token: "gho_signal_token" }));
+  t.after(() => fetchMock.restore());
+
+  const response = await worker.fetch(
+    exchangeRequest({
+      code: "oauth-code",
+      redirect_uri: FAH_CONSOLE_CALLBACK_URL,
+    }),
+    environment(),
+  );
+
+  assert.equal(response.status, 200);
+  assert.equal(fetchMock.calls.length, 1);
+  const { signal } = fetchMock.calls[0].options;
+  assert.ok(signal instanceof AbortSignal, "fetch must receive an AbortSignal");
+  assert.equal(signal.aborted, false);
+});
+
+test("POST /exchange times out a hung GitHub fetch with 502 github_unavailable", async (t) => {
+  const fetchMock = mockFetch(
+    (url, options) =>
+      new Promise((resolve, reject) => {
+        options.signal.addEventListener("abort", () =>
+          reject(options.signal.reason),
+        );
+      }),
+  );
+  t.after(() => fetchMock.restore());
+
+  const started = Date.now();
+  const response = await worker.fetch(
+    exchangeRequest({
+      code: "oauth-code",
+      redirect_uri: FAH_CONSOLE_CALLBACK_URL,
+    }),
+    environment({ GITHUB_TIMEOUT_MS: "25" }),
+  );
+  const elapsed = Date.now() - started;
+
+  assert.ok(elapsed < 2000, `request must not hang (took ${elapsed} ms)`);
+  assert.equal(fetchMock.calls.length, 1);
+  assert.equal(response.status, 502);
+  assertNoStore(response);
+  assertCors(response);
+  assert.deepEqual(await response.json(), {
+    error: "github_unavailable",
+    error_description: "GitHub timed out.",
+  });
+});
+
+test("POST /exchange maps a GitHub fetch TimeoutError to 502 github_unavailable", async (t) => {
+  const fetchMock = mockFetch(() => {
+    throw new DOMException("The operation was aborted.", "TimeoutError");
+  });
+  t.after(() => fetchMock.restore());
+
+  const response = await worker.fetch(
+    exchangeRequest({
+      code: "oauth-code",
+      redirect_uri: FAH_CONSOLE_CALLBACK_URL,
+    }),
+    environment(),
+  );
+
+  assert.equal(response.status, 502);
+  assertNoStore(response);
+  assert.deepEqual(await response.json(), {
+    error: "github_unavailable",
+    error_description: "GitHub timed out.",
+  });
+});
+
+test("POST /exchange times out when the GitHub response body stalls", async (t) => {
+  const fetchMock = mockFetch(
+    (url, options) => ({
+      ok: true,
+      json: () =>
+        new Promise((resolve, reject) => {
+          options.signal.addEventListener("abort", () =>
+            reject(options.signal.reason),
+          );
+        }),
+    }),
+  );
+  t.after(() => fetchMock.restore());
+
+  const response = await worker.fetch(
+    exchangeRequest({
+      code: "oauth-code",
+      redirect_uri: FAH_CONSOLE_CALLBACK_URL,
+    }),
+    environment({ GITHUB_TIMEOUT_MS: "25" }),
+  );
+
+  assert.equal(response.status, 502);
+  assertNoStore(response);
+  assert.deepEqual(await response.json(), {
+    error: "github_unavailable",
+    error_description: "GitHub timed out.",
+  });
 });
 
 test("non-POST methods on the /token alias are 405 with CORS and no-store", async (t) => {

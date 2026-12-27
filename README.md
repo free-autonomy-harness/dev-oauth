@@ -71,7 +71,9 @@ All token-endpoint responses — success and errors alike, on `/exchange` and
 `/token` — carry `Cache-Control: no-store`.
 
 Invalid input returns `400`. Missing Worker configuration returns `500`, and an
-unavailable or malformed GitHub response returns `502`. If GitHub itself
+unavailable or malformed GitHub response returns `502`; the upstream GitHub
+call carries a 10-second abort timeout (`GITHUB_TIMEOUT_MS` var can override
+it within 1..60000 ms). If GitHub itself
 returns an OAuth error, its `error` and `error_description` are passed through
 unchanged (`400` when GitHub's token response carries the error, `502` when
 GitHub's response itself failed), with a Worker-supplied `error_description`
@@ -92,6 +94,7 @@ The Worker's own error codes:
 |---|---|---|
 | `400` | `invalid_json` | Body is not valid JSON. |
 | `400` | `invalid_request_body` | JSON is not an object. |
+| `400` | `invalid_body` | Request body could not be read. |
 | `400` | `duplicate_parameter` | A form parameter was repeated. |
 | `400` | `code_and_redirect_uri_required` | `code` or `redirect_uri` is missing. |
 | `400` | `invalid_code` | `code` is not 1-256 printable ASCII characters. |
@@ -99,11 +102,13 @@ The Worker's own error codes:
 | `400` | `invalid_content_length` | `Content-Length` is not a non-negative integer. |
 | `403` | `origin_required` | No `Origin` header. |
 | `403` | `origin_not_allowed` | `Origin` does not exactly match `ALLOWED_ORIGIN` (or is `null`). |
+| `405` | `method_not_allowed` | Non-`GET` on `/health` (`Allow: GET`), or non-`POST`/`OPTIONS` on a token path (`Allow: POST, OPTIONS`). |
 | `413` | `payload_too_large` | Body exceeds 8192 bytes. |
 | `415` | `unsupported_media_type` | `Content-Type` is not allowlisted. |
 | `429` | `rate_limited` | Too many requests: per-IP limit exceeded on a `POST` token path. Carries `Retry-After: 60`. |
 | `500` | `server_misconfigured` | `ALLOWED_ORIGIN` is invalid, or GitHub credentials are missing. |
-| `502` | `github_unavailable` / `github_invalid_response` / `github_upstream_error` | GitHub could not be reached or answered unusably. |
+| `400` | `github_oauth_error` | GitHub answered 200 with an OAuth error field but no usable `error` string. |
+| `502` | `github_unavailable` / `github_oauth_error` / `github_invalid_response` / `github_upstream_error` | GitHub could not be reached (including a 10s timeout), returned an OAuth error without a usable `error`, or answered unusably (the same OAuth-error code maps to 502 when GitHub itself answered non-2xx). |
 
 Rate limiting applies only to `POST` requests on the token paths
 (`/exchange`, `/exchange/`, `/token`, `/token/`), after the foreign-Origin

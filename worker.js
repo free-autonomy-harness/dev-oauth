@@ -17,6 +17,27 @@ const MAX_BODY_BYTES = 8192;
 // huge or exotic is forwarded upstream.
 const MAX_CODE_LENGTH = 256;
 const MAX_REDIRECT_URI_LENGTH = 2048;
+// Upper bound on the upstream GitHub OAuth call: a hung fetch must not hold
+// the request open forever. A GITHUB_TIMEOUT_MS var in 1..60000 ms may
+// override it (tests use a small value); anything else uses the 10s default.
+const GITHUB_TIMEOUT_MS = 10_000;
+const MAX_GITHUB_TIMEOUT_MS = 60_000;
+
+export function githubTimeoutMs(env) {
+  const value = env?.GITHUB_TIMEOUT_MS;
+  const parsed =
+    typeof value === "number"
+      ? value
+      : typeof value === "string" && /^[1-9]\d*$/.test(value)
+        ? Number(value)
+        : NaN;
+  return Number.isSafeInteger(parsed) &&
+    parsed >= 1 &&
+    parsed <= MAX_GITHUB_TIMEOUT_MS
+    ? parsed
+    : GITHUB_TIMEOUT_MS;
+}
+
 // Plain http redirect_uris are only tolerated for loopback development hosts.
 const LOCAL_REDIRECT_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 // 1..256 printable ASCII characters: no spaces, no control characters.
@@ -344,7 +365,9 @@ function parseFormBody(text) {
   const seen = new Set();
   for (const key of params.keys()) {
     if (seen.has(key)) {
-      return { ok: false, duplicate: key };
+      // Never echo the repeated key: it is caller-controlled input and may
+      // carry control characters or secret-looking data.
+      return { ok: false };
     }
     seen.add(key);
   }
@@ -460,7 +483,7 @@ async function handleExchange(request, env, headers) {
     if (!parsed.ok) {
       return tokenErrorResponse(
         "duplicate_parameter",
-        `Duplicate parameter: ${parsed.duplicate}.`,
+        "Duplicate form parameter.",
         400,
         headers,
       );
@@ -523,6 +546,34 @@ async function handleExchange(request, env, headers) {
     );
   }
 
+  // Ref-таймер + AbortController вместо AbortSignal.timeout: у unref-таймера
+  // Node 22 event loop завершается раньше срабатывания abort (тесты CI
+  // отменялись), а clearTimeout в finally не оставляет висящих таймеров.
+  const githubAbort = new AbortController();
+  const githubTimer = setTimeout(
+    () =>
+      githubAbort.abort(
+        new DOMException("The operation was aborted.", "TimeoutError"),
+      ),
+    githubTimeoutMs(env),
+  );
+  const githubSignal = githubAbort.signal;
+  try {
+    return await exchangeWithGithub(env, code, redirectUri, githubSignal, headers);
+  } finally {
+    clearTimeout(githubTimer);
+  }
+}
+
+async function exchangeWithGithub(env, code, redirectUri, githubSignal, headers) {
+  const githubTimeoutResponse = () =>
+    tokenErrorResponse(
+      "github_unavailable",
+      "GitHub timed out.",
+      502,
+      headers,
+    );
+
   let githubResponse;
   try {
     githubResponse = await fetch(GITHUB_TOKEN_URL, {
@@ -537,8 +588,16 @@ async function handleExchange(request, env, headers) {
         code,
         redirect_uri: redirectUri,
       }),
+      signal: githubSignal,
     });
-  } catch {
+  } catch (error) {
+    const timedOut =
+      githubSignal.aborted ||
+      error?.name === "TimeoutError" ||
+      error?.name === "AbortError";
+    if (timedOut) {
+      return githubTimeoutResponse();
+    }
     return tokenErrorResponse(
       "github_unavailable",
       "GitHub is unavailable.",
@@ -551,6 +610,9 @@ async function handleExchange(request, env, headers) {
   try {
     githubPayload = await githubResponse.json();
   } catch {
+    if (githubSignal.aborted) {
+      return githubTimeoutResponse();
+    }
     return tokenErrorResponse(
       "github_invalid_response",
       "GitHub returned an invalid response.",

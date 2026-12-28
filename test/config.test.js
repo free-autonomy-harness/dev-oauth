@@ -214,3 +214,22 @@ test("local secret and Wrangler state files are gitignored", () => {
   assert.match(gitignore, /^\.dev\.vars\s*$/m);
   assert.match(gitignore, /^\.wrangler\/\s*$/m);
 });
+
+test("ci.yml pins every action to a full 40-hex commit SHA", () => {
+  const ci = readFileSync(new URL(".github/workflows/ci.yml", root), "utf8");
+  const active = ci
+    .split(/\r?\n/)
+    .filter((line) => !line.trimStart().startsWith("#"))
+    .join("\n");
+  const uses = [...active.matchAll(/^\s*(?:-\s*)?uses:\s*([^\s#]+)/gm)].map(
+    (match) => match[1],
+  );
+  assert.ok(uses.length >= 2, "ci.yml must use at least checkout and setup-node");
+  for (const action of uses) {
+    assert.match(
+      action,
+      /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+@[0-9a-f]{40}$/,
+      `action must be pinned to a full commit SHA: ${action}`,
+    );
+  }
+});
